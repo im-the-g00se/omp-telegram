@@ -11,9 +11,16 @@ commands like `/spawn`, `/sessions`, `/cleanup`, and `/status`.
 - [omp](https://github.com/can1357/oh-my-pi) 18.1.16 or newer
 - [Bun](https://bun.sh/) 1.3 or newer
 - A Telegram bot from [@BotFather](https://t.me/BotFather)
-- [herdr](https://herdr.dev/) for `/spawn`, `/sessions`, and stale-topic auto-resume
+- [Herdr](https://herdr.dev/) Classic or Herdr App with [Core](https://github.com/herdrdev/herdr-core) for terminal control
 
-Regular Telegram chat works without herdr.
+Regular Telegram chat works without Herdr. In Herdr App, keep `hc`, `herdr-app`,
+`omp` and `bun` on PATH. Start omp in the App, then run `/telegram doctor` and
+`/telegram daemon restart` after switching from Classic or upgrading the plugin.
+Core launches use `--session-id` and auto-resume requires `omp session lease`
+(omp 19.8.9). See [Herdr App](docs/guide.md#herdr-app) for offline limits.
+
+Set `OMP_TELEGRAM=0` to disable the bridge for one process, even with autostart
+enabled. Task subagents and marked team workers are excluded by default.
 
 ## 1. Install
 
@@ -104,8 +111,8 @@ of an idle rename. A failed rename warns once per name and retries on a later
 check without blocking routing. The registry format and saved session/herdr
 resume identities don't change.
 
-Switching back to `space` puts each topic's space name back once, then stops
-editing topics. Live sessions pick up a mode switch without a restart.
+Switching back to `space` restores the space name. Herdr App sessions also
+track space renames. Live sessions pick up a mode switch without a restart.
 `/telegram topics names [status]` shows the current mode. `/rename` still renames
 the omp session in space mode, and its reply says the topic keeps the space name.
 
@@ -239,8 +246,8 @@ actually in force.
   herdr reachability without printing the bot token.
 - **No omp control topic:** enable private-chat topics in BotFather, then run
   `/telegram daemon restart`.
-- **`/spawn` says herdr is unavailable:** run omp inside a herdr-managed pane;
-  `/spawn dir` can create a workspace from any existing herdr session.
+- **`/spawn` says Herdr is unavailable:** check `/telegram doctor` inside the
+  intended Herdr session. Keep the App open to create spaces and worktrees.
 - **A running session has no topic:** restart that omp session, then check
   `/sessions` again.
 - **A stale topic will not resume:** legacy topics and sessions started outside

@@ -43,7 +43,7 @@ same poll lock and provides the identical routing behavior.
 
 - omp ≥ 18.1.16, Bun ≥ 1.3
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
-- [herdr](https://herdr.dev/) for `/spawn` and `/sessions` (chat bridging works without it)
+- [Herdr](https://herdr.dev/) Classic or Herdr App + Core for terminal control (chat bridging works without it)
 
 ## Install
 
@@ -98,6 +98,7 @@ The bridge is enabled when **any** of these is true at session start:
 |---|---|
 | `omp --telegram` | this session only |
 | `OMP_TELEGRAM=1` env | this session only |
+| `OMP_TELEGRAM=0` env | disable for this process, overriding the flag and saved settings |
 | `/telegram on` (sets `enabled`) | every session, until `/telegram off` |
 
 If no token is configured it stays passive and warns once (`no bot token`).
@@ -192,8 +193,8 @@ unref'd 30-second comparison. Failed edits warn once per name and retry;
 change.
 
 Switching back to `space` restores each owned topic's space name once, retrying
-on the 30-second check until it lands. After that, space mode makes no edits and
-runs no sync interval. A settings-file watcher lets every live owning session
+on the 30-second check until it lands. Only Core keeps checking placement and
+space renames after that. A settings-file watcher lets every live owning session
 react to a mode switch without a restart. `topics names [status]` shows the
 current mode, which also appears in topics status beside tidy. `/rename` still
 changes the omp session in space mode; its reply says the topic keeps the space
@@ -248,6 +249,40 @@ and starts `omp --resume` with the exact saved session file. The resumed process
 reclaims that same topic and consumes the queue. Concurrent messages queue
 without starting duplicate processes. `/stop` never starts an idle session, and
 configured groups never receive process-spawning authority.
+Older claims that lack the original profile or exact session file are still
+readable. Resume those sessions locally once to refresh their metadata.
+
+### Herdr App
+
+Start omp inside a local Herdr App terminal. Core markers take priority over
+Classic; a bad socket or stale address is reported, not silently redirected.
+`/telegram doctor` shows the selected backend, CLI, server, window, terminal
+and control capabilities. Restart the Telegram daemon from the intended backend
+after switching. The daemon needs Bun on PATH, but not a live parent terminal.
+
+- `/sessions` lists local spaces and registered omp sessions. The card button
+  stays in the owner's DM. **Send card to topic** posts it in that DM topic
+  (Telegram has no documented direct link to a private bot topic). **Open topic**
+  links to a configured forum supergroup without posting the card there.
+- `/spawn` opens a separate background tab in the selected space's folder.
+  `/spawn dir` creates a local space. `/spawn new` uses Git to create a sibling
+  `<repository>-<branch>` worktree (slashes become hyphens), then opens a space
+  there. It never replaces an existing checkout. New spaces require the App.
+- Keep the plugin installed and enabled in the launching omp profile. Core uses
+  `--session-id` for new sessions and `omp session lease` to check ownership
+  before `--resume` (omp 19.8.9). The lease check and launch use the saved
+  profile, agent directory and XDG data, state and cache directories, even
+  when the Core server has different defaults.
+  Resume uses the exact saved file, not a title or a directory match. A closed tab is
+  replaced. With the window closed, a live Core terminal must still confirm
+  the saved space. If the space was deleted, the file is missing or ownership
+  is uncertain, check the session locally instead of starting another copy.
+- Both backends count sessions registered with the bridge, not every process
+  called `omp`. A session without a Telegram route has a read-only status card.
+- By default built-in task agents, `omp.run`/`omp.role` and `team.parent`
+  workers and worker overlay/prompt pairs do not register. A parent alone
+  does not hide a session. `/telegram set filterSubagents off` opts into team
+  sessions; restart affected processes. `OMP_TELEGRAM=0` always wins.
 
 ### `set` keys
 
@@ -256,6 +291,7 @@ configured groups never receive process-spawning authority.
 | `streaming` | `true` (live preview) \| `false` (per turn) \| `final` (last message only) \| `explicit` (nothing automatic) | `true` |
 | `richMessages` | `off` (MarkdownV2) \| `auto` (rich constructs) \| `on` (prefer rich Markdown) | `off` |
 | `profile` | `daemon` (headless host: forces `explicit`, no idle notify post, `telegram_ask` always on) \| `default` | `default` |
+| `filterSubagents` | `on` (main sessions only) \| `off` | `on` |
 | `deliverAs` | `steer` \| `followUp` — how inbound queues while the agent is busy | `followUp` |
 | `chunkMode` | `length` \| `newline` | `newline` |
 | `textChunkLimit` | `1`–`4096`; also caps rich source when explicitly set | unset (4096 legacy; 32768 whole rich) |
@@ -647,7 +683,7 @@ the herdr agent/space/folder name in space mode, inside one operator-chosen chat
 /telegram topics tidy on      # tidy this session's topic on clean exit (delete in DM host, close in group host)
 /telegram topics tidy off     # keep topics after exit for re-adoption (default)
 /telegram topics names session # follow omp session names
-/telegram topics names space   # herdr/space/folder titles, no ongoing sync (default)
+/telegram topics names space   # herdr/space/folder titles (default)
 /telegram topics names status  # show the current naming mode
 ```
 
@@ -661,7 +697,7 @@ the herdr agent/space/folder name in space mode, inside one operator-chosen chat
   title on every restart rather than once. On a host where several panes share one parent
   directory, that combination is what used to title every topic after the shared
   directory. Outside herdr, `basename(cwd)` is all there is. A session
-  restarted in the same directory **re-adopts**
+  resumed from the same saved file **re-adopts**
   its existing topic instead of creating a duplicate; a second live session in the same
   directory gets a `<name>-<pid>` topic. Sessions already running when topics are first
   enabled must reload or restart before they claim one.
@@ -734,9 +770,9 @@ starts a fresh session in a brand-new topic.
   sends normal omp user turns with the session's workspace and tool access. Use
   sender allowlists; do not connect untrusted or public groups.
 - **Owner-only auto-resume:** only a normal message from the paired owner's
-  private DM can resume a stale topic. The saved herdr workspace and terminal
-  identities are revalidated before `pane run`; Telegram message text is queued
-  as data and never interpolated into the shell command.
+  private DM can resume a stale topic. The saved session and destination are
+  revalidated before launch. Telegram message text is queued as data and never
+  passed as a command argument or interpolated into a shell command.
 - **Outbound gate:** `telegram_send` / `telegram_react` can only target the paired
   owner or a configured group. The **topics chat** is no exception.
 - **State-file guard:** the bridge refuses to send its own `.env` / `access.json`

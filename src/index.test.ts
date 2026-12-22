@@ -189,6 +189,7 @@ describe("/telegram argument completions", () => {
     expect(labels("set chunkMode ")).toEqual(["length", "newline"]);
     expect(labels("set streaming ")).toEqual(["true", "false", "final", "explicit"]);
     expect(labels("set profile ")).toEqual(["daemon", "default"]);
+    expect(labels("set filterSubagents ")).toEqual(["on", "off"]);
   });
 
   test("value replaces the whole argument so nested picks round-trip", () => {

@@ -123,6 +123,15 @@ describe("disabled DM policy", () => {
 });
 
 describe("transactional access updates", () => {
+  test("only an explicit boolean false opts out of subagent filtering", () => {
+    for (const value of [undefined, true, "off", "false", 0, null]) {
+      writeFileSync(statePath("access.json"), JSON.stringify({ filterSubagents: value }));
+      expect(loadAccess().filterSubagents).not.toBe(false);
+    }
+    saveAccess({ ...defaultAccess(), filterSubagents: false });
+    expect(updateAccess((access) => { access.enabled = true; }).filterSubagents).toBe(false);
+  });
+
   test("a pairing mutation starts from fresh disk state instead of overwriting concurrent config", () => {
     saveAccess(defaultAccess());
     const stale = loadAccess();

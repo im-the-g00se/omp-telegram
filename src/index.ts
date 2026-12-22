@@ -6,16 +6,17 @@
 import { constants, type Dirent, existsSync, readFileSync, statSync } from "node:fs";
 import { access as fsAccess, readFile, readdir, stat } from "node:fs/promises";
 import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
   type Access,
   assertAllowedChat,
   notifyTarget,
   canAnswerPrompt,
-  defaultAccess,
   effectiveDeliveryStatus,
   effectiveStreaming,
   isDmChat,
+  isMentioned,
   isPairedOwnerDm,
   loadAccess,
   pairedOwnerId,
@@ -36,8 +37,9 @@ import {
   tg,
   webhookConflictHint,
 } from "./api";
-import { type BridgeHost, clearOwnerBotCommands, ensureControlTopic as ensureBridgeControlTopic, handleUpdate, syncBotCommands, tidyRemoteTopic } from "./bridge";
-import { SpawnController, agentNameForSession, findSessionSpace, listControlSpaces, sendCommandMessage } from "./control";
+import { type BridgeHost, clearOwnerBotCommands, ensureControlTopic as ensureBridgeControlTopic, handleUpdate, recoverPendingResumes, syncBotCommands, tidyRemoteTopic } from "./bridge";
+import { SpawnController, sendCommandMessage } from "./control";
+import { type CurrentSpace, herdr, isWorkerProcess, matchesResume } from "./herdr";
 import { daemonAlive, daemonDisableReason, ensureDaemon, readDaemonState } from "./daemon";
 import { pruneInbox } from "./inbox";
 import { Outbound, OutboundDeliveryError } from "./outbound";
@@ -52,8 +54,10 @@ import {
   isAlive,
   loadDmOwner,
   loadRegistry,
+  parkDmOwner,
   sameSession,
   purgeRouteDir,
+  refreshThread,
   releaseThread,
   sessionTopicTitle,
   watchRoute,
@@ -65,7 +69,7 @@ import { SETTINGS_GRAMMAR, SETTING_HELP } from "./settings";
 import { DeliveryReporter } from "./delivery";
 import { SessionCardController, publishSessionStatus, removeSessionStatus, type SessionStatusSnapshot } from "./session-status";
 import { RunLifecycle } from "./run-lifecycle";
-import { availableTopicName, topicName, TopicNameSync } from "./topic-name";
+import { availableTopicName, SPACE_NAME_MAX, topicName, TopicNameSync } from "./topic-name";
 import { handleSessionRename } from "./session-rename";
 
 
@@ -500,23 +504,49 @@ function errorResult(text: string): { content: ContentBlock[]; isError: true } {
 
 
 export default function telegramExtension(pi: ExtensionAPI): void {
+  if (process.env.OMP_TELEGRAM === "0") return;
+  let access = loadAccess();
+  if (access.filterSubagents !== false && isWorkerProcess()) return;
+
+  const backend = herdr();
   const T = pi.typebox.Type;
   const log = pi.logger;
   const warn = (m: string): void => log.warn(`[telegram] ${m}`);
 
-  let access: Access = defaultAccess();
+  let resumeAccepted: boolean | undefined;
+  function excluded(ctx: ExtensionContext): boolean {
+    const tools = ctx.hasUI || ("agent" in ctx && ctx.agent) ? [] : pi.getActiveTools();
+    if (isTaskSubagent(ctx, tools) && loadAccess(warn).filterSubagents !== false) return true;
+    // A Telegram-initiated --resume may have opened a continuation or fork.
+    // Validate before the first event, not again on deliberate local navigation.
+    if (resumeAccepted === undefined) {
+      resumeAccepted = matchesResume({
+        sessionId: ctx.sessionManager?.getSessionId(),
+        sessionFile: ctx.sessionManager?.getSessionFile(),
+      });
+      if (!resumeAccepted) ctx.ui.notify("telegram: the resumed conversation does not match the requested session; bridge disabled", "error");
+    }
+    return !resumeAccepted;
+  }
   let token = "";
   let botUsername = "";
   let botHasTopics: boolean | undefined; // getMe.has_topics_enabled — undefined until first getMe, or on older servers that omit the field
   let botAllowsUserTopics: boolean | undefined; // getMe.allows_users_to_create_topics — when true, a command typed outside a topic spawns a stray DM topic
   let lastCtx: ExtensionContext | undefined;
   let lockRetryTimer: NodeJS.Timeout | undefined;
-  let ownTopic: { threadId: number; name: string } | undefined;
+  let ownTopic: { chatId: string; threadId: number; name: string } | undefined;
+  let stopped = false;
+  // A stopped bridge may restart under the same PID. A new conversation can
+  // also replace a pending claim without stopping the shared poller.
+  let routeEpoch = 0;
+  let routeSession: Pick<ThreadEntry, "sessionId" | "sessionFile"> | undefined;
+  let pendingTopic: { chatId: string; task: Promise<void> } | undefined;
+  let previousHost = access.topicsChat;
   const topicNameSync = new TopicNameSync();
   let syncedTopicName: string | undefined;
-  let ownSpace: { workspaceId: string; label: string; terminalIds: string[] } | undefined;
-  /** herdr agent name for this session, when herdr named this pane. */
-  let ownAgentName: string | undefined;
+  let ownSpace: CurrentSpace | undefined;
+  let classicAgentName: string | undefined;
+  let spaceWarning = false;
   let stopWatch: (() => void) | undefined;
   let stopDmWatch: (() => void) | undefined;
   let stopLockBeat: (() => void) | undefined;
@@ -524,6 +554,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   let savedPromptTools: string[] | undefined;
   let compacting = false;
   const poller = new Poller();
+  let pollingEpoch = 0;
   const outbound = new Outbound(() => access, log);
   const deliveries = new DeliveryReporter(
     (method, payload) => tg(token, method, payload),
@@ -533,6 +564,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   const inbound = new InboundDelivery({
     getAccess: () => loadAccess(warn),
     getToken: () => token,
+    recipientKey: inboundRecipient,
     isBusy: () => lastCtx ? !lastCtx.isIdle() : false,
     sendUserMessage: (content, options) => pi.sendUserMessage(content, options),
     markActive: (chatId, threadId) => outbound.markActive(chatId, threadId),
@@ -561,7 +593,9 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     warn,
   });
   const spawnController = new SpawnController({
+    backend,
     getAccess: () => loadAccess(warn),
+    canLaunch: () => !stopped && bridgeEnabled(loadAccess(warn)) && poller.running && readLockOwner(lockPath)?.pid === process.pid,
     callTelegram: (method, payload) => tg(token, method, payload),
     warn,
   });
@@ -592,16 +626,14 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   const lockPath = statePath("bot.lock");
   const bridgeHost: BridgeHost = {
     isDaemon: false,
+    backend,
     selfPid: process.pid,
     token: () => token,
     botUsername: () => botUsername,
     botHasTopics: () => botHasTopics,
     botAllowsUserTopics: () => botAllowsUserTopics,
-    ownThreadId: () => ownTopic?.threadId,
-    sessionIdentity: () => ({
-      sessionId: lastCtx?.sessionManager.getSessionId(),
-      sessionFile: lastCtx?.sessionManager.getSessionFile(),
-    }),
+    ownThreadId: () => topicFor(loadAccess(warn))?.threadId,
+    sessionIdentity: () => sessionIdentity(lastCtx),
     callTelegram: (method, payload) => tg(token, method, payload),
     warn,
     log,
@@ -631,7 +663,10 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       outbound.setToken(nextToken);
       ensureDaemon(warn);
     },
-    start: (ctx) => startBot(ctx, true),
+    start: (ctx) => {
+      stopped = false;
+      return startBot(ctx, true);
+    },
     configureTopics: (ctx, arg) => cmdTopics(ctx, arg),
     doctor: (ctx) => cmdDoctor(ctx),
     syncProfile: (current) => syncDaemonAskTool(current),
@@ -639,22 +674,78 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     warn,
   });
 
-  async function updateSessionStatus(ctx: ExtensionContext, phase?: SessionStatusSnapshot["state"]): Promise<void> {
-    if (isTaskSubagent(ctx, pi.getActiveTools())) return;
+  /** Also check at send time: another process can replace access.json before the watch callback. */
+  function observeTopicHost(chatId: string | undefined): void {
+    if (chatId === previousHost) return;
+    if (previousHost) outbound.forgetTopicHost(previousHost);
+    previousHost = chatId;
+  }
+
+  function topicFor(current: Access) {
+    return ownTopic?.chatId === current.topicsChat ? ownTopic : undefined;
+  }
+
+  function sessionIdentity(ctx?: ExtensionContext) {
+    return { sessionId: ctx?.sessionManager?.getSessionId(), sessionFile: ctx?.sessionManager?.getSessionFile() };
+  }
+
+  function ownsClaim(entry: ThreadEntry | undefined, ctx: ExtensionContext): boolean {
+    return entry?.pid === process.pid &&
+      entry.sessionId === ctx.sessionManager.getSessionId() &&
+      (!entry.sessionFile || entry.sessionFile === ctx.sessionManager.getSessionFile());
+  }
+
+  function ownsTopic(current: Access, ctx: ExtensionContext, chatId: string, threadId: number): boolean {
+    const topic = topicFor(current);
+    if (!topic || topic.chatId !== chatId || topic.threadId !== threadId) return false;
+    const registry = loadRegistry(warn);
+    return registry.chatId === chatId && ownsClaim(registry.threads[String(threadId)], ctx);
+  }
+
+  function inboundRecipient(msg: TgMessage, current: Access): string | undefined {
+    const ctx = lastCtx;
+    if (!ctx || !token || !bridgeEnabled(current) || !msg.from) return undefined;
+    const chatId = String(msg.chat.id);
+    if (!canAnswerPrompt(String(msg.from.id), chatId, msg.chat.type, current)) return undefined;
+    if (msg.chat.type !== "private" && (current.groups[chatId].requireMention ?? true)
+      && !isMentioned(msg, botUsername, current.mentionPatterns)) return undefined;
+    const threadId = messageThreadId(msg);
+    let route = "poller";
+    if (threadId != null && current.topicsChat === chatId) {
+      if ((msg.chat.type === "private" && threadId === current.controlThreadId) || !ownsTopic(current, ctx, chatId, threadId)) return undefined;
+      route = "topic";
+    } else if (msg.chat.type === "private") {
+      const owner = loadDmOwner(warn);
+      if (owner) {
+        if (!ownsClaim(owner, ctx)) return undefined;
+        route = "dm";
+      }
+    }
+    if (route === "poller" && !poller.running) return undefined;
+    return JSON.stringify([route, ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()]);
+  }
+
+  async function updateSessionStatus(ctx: ExtensionContext, phase?: SessionStatusSnapshot["state"], passive = false): Promise<void> {
+    if (excluded(ctx)) return;
     const current = loadAccess(warn);
     if (!bridgeEnabled(current)) return;
     if (phase) sessionPhase = waitingInputs.size > 0 && phase !== "idle" ? "waiting" : phase;
-    lastActivityAt = Date.now();
+    if (!passive) lastActivityAt = Date.now();
     const usage = ctx.getContextUsage?.();
     const model = ctx.model ?? ctx.models?.current?.();
+    const topic = topicFor(current);
+    const ownerId = pairedOwnerId(current);
+    const dmChat = !topic && ownerId && current.dmPolicy !== "disabled" && ownsClaim(loadDmOwner(warn), ctx) ? ownerId : undefined;
     const snapshot: SessionStatusSnapshot = {
       pid: process.pid,
       sessionId: ctx.sessionManager.getSessionId(),
       sessionFile: ctx.sessionManager.getSessionFile(),
-      name: ownTopic?.name ?? basename(process.cwd()),
+      core: ownSpace?.core,
+      classicPaneId: backend.kind === "classic" ? process.env.HERDR_PANE_ID : undefined,
+      name: topic?.name ?? basename(process.cwd()),
       cwd: process.cwd(),
-      chatId: ownTopic ? current.topicsChat : undefined,
-      threadId: ownTopic?.threadId,
+      chatId: topic?.chatId ?? dmChat,
+      threadId: topic?.threadId,
       state: sessionPhase,
       model: model ? `${model.provider}/${model.id}` : undefined,
       thinking: pi.getThinkingLevel(),
@@ -665,18 +756,18 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     await publishSessionStatus(snapshot, token ? bridgeHost.callTelegram : undefined)
       .catch((err) => warn(`session status update failed: ${String(err)}`));
   }
-  outbound.setMissingThreadHandler(async (_chatId, threadId) => {
-    if (!ownTopic || threadId !== ownTopic.threadId) return undefined;
-    releaseThread(threadId, process.pid, warn);
-    ownTopic = undefined;
-    stopWatch?.();
-    stopWatch = undefined;
+  outbound.setMissingThreadHandler(async (chatId, threadId) => {
+    const topic = topicFor(loadAccess(warn));
+    if (topic?.chatId !== chatId || threadId !== topic.threadId) return undefined;
+    if (!releaseThread(threadId, process.pid, warn, chatId)) return undefined;
+    parkTopic();
     await ensureTopic(lastCtx);
-    return bridgeHost.ownThreadId();
+    const fresh = topicFor(loadAccess(warn));
+    return fresh?.chatId === chatId ? fresh.threadId : undefined;
   });
 
   function bridgeEnabled(a: Access): boolean {
-    return pi.getFlag("telegram") === true || process.env.OMP_TELEGRAM === "1" || a.enabled;
+    return !stopped && (pi.getFlag("telegram") === true || process.env.OMP_TELEGRAM === "1" || a.enabled);
   }
 
   function daemonAskEnabled(a: Access): boolean {
@@ -735,7 +826,9 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   }
 
   async function acquireAndLaunch(ctx: ExtensionContext | undefined, announce: boolean): Promise<boolean> {
-    if (poller.running) return true;
+    if (stopped || poller.running) return true;
+    const startup = pollingEpoch;
+    const cancelled = () => stopped || startup !== pollingEpoch;
     if (daemonAlive(readDaemonState())) return false;
     const lock = acquireLock(lockPath, {
       identity: {
@@ -756,6 +849,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     stopLockBeat = startLockHeartbeat(lockPath);
     try {
       const me = await tg<{ username: string; has_topics_enabled?: boolean; allows_users_to_create_topics?: boolean }>(token, "getMe");
+      if (cancelled()) return true;
       botUsername = me.username;
       botHasTopics = me.has_topics_enabled;
       botAllowsUserTopics = me.allows_users_to_create_topics;
@@ -763,6 +857,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
         notifyOnce(ctx, "telegram: your bot lets users create DM topics — disable it in @BotFather (Bot Settings) so /spawn and other commands don't leave stray topics.", "warning");
       }
     } catch (err) {
+      if (cancelled()) return true;
       const detail = err instanceof TgError && err.code === 401 ? "invalid bot token (401)" : `getMe failed — ${String(err)}`;
       ctx?.ui.notify(`telegram: ${detail} — run /telegram token <token>`, "error");
       stopLockBeat?.();
@@ -771,9 +866,15 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       return true; // token/network problem — don't spin the lock retry
     }
     await syncBotCommands((method, payload) => tg(token, method, payload), pairedOwnerId(access));
+    if (cancelled()) return true;
     await ensureControlTopic(ctx);
+    if (cancelled() || poller.running || readLockOwner(lockPath)?.pid !== process.pid) return true;
     outbound.setToken(token);
+    const epoch = ++pollingEpoch;
     poller.start(token, (update) => handleUpdate(bridgeHost, update), onFatal, log);
+    recoverPendingResumes(bridgeHost, () =>
+      !stopped && pollingEpoch === epoch && poller.running && readLockOwner(lockPath)?.pid === process.pid,
+    );
     if (lockRetryTimer) {
       clearInterval(lockRetryTimer);
       lockRetryTimer = undefined;
@@ -784,7 +885,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   }
 
   function armLockRetry(ctx: ExtensionContext | undefined, announce: boolean, intervalMs = 30_000): void {
-    if (lockRetryTimer) return;
+    if (stopped || lockRetryTimer) return;
     lockRetryTimer = setInterval(() => {
       if (poller.running) return;
       void acquireAndLaunch(ctx, announce).catch((err) => warn(`lock retry failed: ${String(err)}`));
@@ -793,7 +894,12 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   }
 
   async function startBot(ctx: ExtensionContext | undefined, announce = false): Promise<void> {
-    if (poller.running) return;
+    if (stopped || poller.running) return;
+    const startup = pollingEpoch;
+    const route = routeEpoch;
+    // Navigation while the bridge was off did not pass through sessionBoundary.
+    // Bind this startup before any Core lookup, even without topics or a DM pin.
+    routeSession = sessionIdentity(ctx);
     token = resolveToken();
     if (!token) {
       notifyOnce(ctx, "telegram: no bot token — run /telegram token <token>", "warning");
@@ -802,19 +908,21 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     const daemon = ensureDaemon(warn);
     outbound.setToken(token); // outbound (telegram_send/react, idle pings) works even when another session holds the poll lock
     await ensureTopic(ctx);
-    await captureOwnSpace(ctx);
-    const claim = claimDmOwner(
-      threadEntry(ctx, process.cwd(), ownTopic?.name ?? basename(process.cwd())),
-      { force: process.env.OMP_TELEGRAM_DM_OWNER === "1" },
-      warn,
-    );
-    if (claim.ok) startDmWatch();
-    else
-      log.debug(
-        `[telegram] untopiced DMs pinned to "${claim.owner.name}" (pid ${claim.owner.pid}) — this session will not receive them`,
-      );
-    const launched = daemon === "alive" || daemon === "spawned" ? false : await acquireAndLaunch(ctx, announce);
-    if (!launched) armLockRetry(ctx, announce);
+    if (stopped || startup !== pollingEpoch) return;
+    if (!access.topicsChat && route === routeEpoch) await captureOwnSpace(ctx);
+    if (stopped || startup !== pollingEpoch) return;
+    // Navigation can finish while the first welcome post is in flight.
+    const current = route === routeEpoch ? ctx : lastCtx;
+    const entry = threadEntry(current, process.cwd(), ownTopic?.name ?? basename(process.cwd()), loadDmOwner(warn));
+    const force = process.env.OMP_TELEGRAM_DM_OWNER === "1";
+    if (force || !hasOtherOwner(entry)) {
+      const claim = claimDmOwner(entry, { force }, warn);
+      if (claim.ok) startDmWatch();
+      else log.debug(`[telegram] untopiced DMs pinned to "${claim.owner.name}" (pid ${claim.owner.pid}) — this session will not receive them`);
+    }
+    if (!ownTopic) watchPlacement();
+    const launched = daemon === "alive" || daemon === "spawned" ? false : await acquireAndLaunch(current, announce);
+    if (!launched && startup === pollingEpoch) armLockRetry(current, announce);
   }
 
   async function stopBot(): Promise<void> {
@@ -825,12 +933,15 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     stopDmWatch?.();
     stopDmWatch = undefined;
     poller.stop();
+    await poller.done();
     releaseLock(lockPath);
     if (lockRetryTimer) {
       clearInterval(lockRetryTimer);
       lockRetryTimer = undefined;
     }
     await outbound.shutdown();
+    token = "";
+    outbound.setToken("");
     stopWatch?.();
     stopWatch = undefined;
     ownTopic = undefined;
@@ -851,73 +962,148 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     }
   }
 
-  async function captureOwnSpace(ctx?: ExtensionContext): Promise<void> {
-    if (ownSpace || process.env.HERDR_ENV !== "1") return;
-    const sessionFile = ctx?.sessionManager.getSessionFile();
-    const workspaceId = process.env.HERDR_WORKSPACE_ID;
-    if (sessionFile && !ownAgentName) {
-      // Independent of the space lookup below: the agent name is what names this
-      // session's topic, and it must survive a space snapshot that fails.
-      ownAgentName = await agentNameForSession(sessionFile).catch((err) => {
-        warn(`could not read this pane's herdr agent name: ${String(err)}`);
-        return undefined;
-      });
+  /** hc still knows the terminal when Herdr App cannot supply the space title and members. */
+  function completePlacement(current: CurrentSpace, ctx?: ExtensionContext): CurrentSpace {
+    if (!current.partial || !current.core) return current;
+    const known = ownSpace?.workspaceId === current.workspaceId ? ownSpace : undefined;
+    let saved: ThreadEntry | undefined;
+    if (!known && ctx) {
+      const sessionId = ctx.sessionManager.getSessionId();
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      const registry = loadRegistry(warn);
+      const topic = registry.chatId === access.topicsChat
+        ? findAdoptableThread(registry, process.cwd(), sessionId, sessionFile)?.[1]
+        : undefined;
+      const previous = topic ?? loadDmOwner(warn);
+      if (previous?.workspaceId === current.workspaceId && sameSession(previous, { sessionId, sessionFile })) saved = previous;
     }
+    if (!known && !saved) return current;
+    const core = known?.core ?? saved?.core;
+    const members = known?.terminalIds ?? saved?.workspaceTerminalIds ?? current.terminalIds;
+    const sameTerminal = core?.terminalId === current.core.terminalId && core.createdMs === current.core.createdMs;
+    return {
+      ...current,
+      label: known?.label ?? saved?.workspaceLabel ?? current.label,
+      terminalIds: members.includes(current.core.terminalId) ? members : [...members, current.core.terminalId],
+      core: {
+        ...current.core,
+        folder: current.core.folder ?? core?.folder,
+        tabId: current.core.tabId ?? (sameTerminal ? core?.tabId : undefined),
+      },
+    };
+  }
+
+  async function captureOwnSpace(ctx?: ExtensionContext): Promise<boolean> {
+    if (stopped || backend.kind === "standalone" || (ownSpace && backend.kind !== "core")) return false;
+    const epoch = routeEpoch;
+    const topic = ownTopic;
+    const currentRoute = () => !stopped && epoch === routeEpoch && topic === ownTopic;
+    const sessionFile = ctx?.sessionManager?.getSessionFile();
     try {
-      const space =
-        (sessionFile ? await findSessionSpace(sessionFile) : undefined) ??
-        (workspaceId ? (await listControlSpaces()).find((candidate) => candidate.workspaceId === workspaceId) : undefined);
-      if (!space) {
-        warn("could not identify the current herdr space; stale-topic auto-resume will be unavailable");
-        return;
-      }
-      ownSpace = { workspaceId: space.workspaceId, label: space.label, terminalIds: space.terminalIds };
+      const snapshot = await backend.current(sessionFile);
+      if (!currentRoute()) return false;
+      if (!snapshot) throw new Error("current space unavailable");
+      const current = completePlacement(snapshot, ctx);
+      spaceWarning = false;
+      if (isDeepStrictEqual(current, ownSpace)) return false;
+      ownSpace = current;
+      return true;
     } catch (err) {
-      warn(`could not snapshot current herdr space; stale-topic auto-resume will be unavailable: ${String(err)}`);
+      if (!currentRoute()) return false;
+      if (!spaceWarning) warn(`could not snapshot current herdr space: ${String(err)}`);
+      spaceWarning = true;
+      // Classic can name the pane even when its separate space lookup fails.
+      if (backend.kind === "classic" && !classicAgentName && sessionFile && backend.fallbackAgentName) {
+        const name = await backend.fallbackAgentName(sessionFile).catch(() => undefined);
+        if (currentRoute()) classicAgentName = name;
+      }
+      return false;
     }
   }
 
-  function threadEntry(ctx: ExtensionContext | undefined, cwd: string, name: string, claimedAt = Date.now()): ThreadEntry {
+  function threadEntry(ctx: ExtensionContext | undefined, cwd: string, name: string, previous?: ThreadEntry): ThreadEntry {
     const sessionId = ctx?.sessionManager.getSessionId();
     const sessionFile = ctx?.sessionManager.getSessionFile();
+    const retained = previous && sameSession(previous, { sessionId, sessionFile }) ? previous : undefined;
     return {
+      // A restart during an hc outage must not erase the last confirmed placement.
+      ...(!ownSpace && backend.kind === "core" ? retained : undefined),
+      ...(retained?.tidyingPid ? { tidyingPid: undefined } : {}),
       pid: process.pid,
       cwd,
       name,
-      claimedAt,
+      claimedAt: retained?.claimedAt ?? Date.now(),
+      ...(backend.kind === "classic" ? { profile: process.env.OMP_PROFILE ?? process.env.PI_PROFILE ?? "default" } : {}),
       ...(sessionId ? { sessionId } : {}),
-      ...(sessionFile ? { sessionFile } : {}),
+      ...(sessionFile || retained?.sessionFile ? { sessionFile: sessionFile ?? retained?.sessionFile } : {}),
       ...(ownSpace
         ? {
             workspaceId: ownSpace.workspaceId,
             workspaceLabel: ownSpace.label,
             workspaceTerminalIds: ownSpace.terminalIds,
+            ...(ownSpace.core ? { core: ownSpace.core } : {}),
           }
         : {}),
     };
   }
 
-  function desiredTopicName(): string {
-    return topicName(pi.getSessionName(), sessionTopicTitle(ownAgentName, ownSpace?.label, process.cwd()));
+  function desiredTopicName(sessionNames: boolean): string {
+    const space = sessionTopicTitle(ownSpace?.agentName ?? classicAgentName, ownSpace?.label, process.cwd());
+    return sessionNames ? topicName(pi.getSessionName(), space) : space;
   }
 
   /** Never hold up routing or agent_end for an optional Telegram title edit. */
-  async function syncTopicName(force = false): Promise<void> {
-    const current = loadAccess(warn);
-    const mode = current.topicsNames ?? "space";
-    if (ownTopic) topicNameSync.configure(mode, checkTopicName);
-    if (!ownTopic || !current.topicsChat || !token || (isDmChat(current.topicsChat) && botHasTopics === false)) return;
-    const desired = mode === "session" ? desiredTopicName() : sessionTopicTitle(ownAgentName, ownSpace?.label, process.cwd());
-    if (mode === "session" && !force && desired === syncedTopicName) return;
+  async function syncTopicName(force = false, ctx = lastCtx): Promise<void> {
+    if (stopped) return;
+    const epoch = routeEpoch;
     const topic = ownTopic;
-    const chatId = current.topicsChat;
-    if (await topicNameSync.check(chatId, topic, desired, (method, payload) => tg(token, method, payload), log)) {
-      if (ownTopic === topic && access.topicsChat === chatId) syncedTopicName = desired;
+    const settings = loadAccess(warn);
+    if (token && ctx && !pendingTopic && topic?.chatId !== settings.topicsChat && bridgeEnabled(settings)) {
+      await ensureTopic(ctx);
+      if (stopped || epoch !== routeEpoch) return;
+      if (!settings.topicsChat) watchPlacement();
+      await updateSessionStatus(ctx, undefined, true);
+      return;
     }
+    let changed = false;
+    if (force && backend.kind === "core" && ctx && topicNameSync.running) {
+      changed = await captureOwnSpace(ctx);
+      if (stopped || epoch !== routeEpoch || topic !== ownTopic || !topicNameSync.running) return;
+      if (changed) {
+        refreshTopicClaim(ctx);
+        if (!topic) await updateSessionStatus(ctx, undefined, true);
+      }
+    }
+    if (!topic) return;
+    const current = force && backend.kind === "core" ? loadAccess(warn) : settings;
+    const mode = current.topicsNames ?? "space";
+    const coreSpace = mode === "space" && backend.kind === "core";
+    topicNameSync.configure(coreSpace ? "core" : mode, pollTopicName);
+    if (current.topicsChat !== topic.chatId || !token || (isDmChat(current.topicsChat) && botHasTopics === false)) return;
+    if (backend.kind === "core" && !ownSpace && (mode === "space" || !pi.getSessionName()?.trim())) return;
+    const desired = desiredTopicName(mode === "session");
+    if (mode === "session" && !force && desired === syncedTopicName) return;
+    const chatId = current.topicsChat;
+    const previousName = topic.name;
+    const synced = await topicNameSync.check(chatId, topic, desired, (method, payload) => tg(token, method, payload), log);
+    if (ownTopic !== topic || access.topicsChat !== chatId) return;
+    if (synced) syncedTopicName = desired;
+    if (backend.kind === "core" && ctx && (changed || previousName !== topic.name)) {
+      await updateSessionStatus(ctx, undefined, true);
+    }
+  }
+
+  function pollTopicName(): void {
+    void syncTopicName(true).catch((err) => warn(`topic name check failed: ${String(err)}`));
   }
 
   function checkTopicName(): void {
     void syncTopicName().catch((err) => warn(`topic name check failed: ${String(err)}`));
+  }
+
+  function watchPlacement(): void {
+    topicNameSync.watchSettings(checkTopicName, log);
+    if (backend.kind === "core") topicNameSync.configure("core", pollTopicName);
   }
 
   function startTopicNameSync(): void {
@@ -937,22 +1123,28 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     );
   }
 
+  function hasOtherOwner(entry: ThreadEntry): boolean {
+    const registry = loadRegistry(warn);
+    return registry.chatId === access.topicsChat && Object.values(registry.threads).some(
+      (other) => other.pid !== process.pid && sameSession(other, entry) && isAlive(other.pid),
+    );
+  }
+
   /** Refresh durable routing identities after turns and session navigation. */
   function refreshTopicClaim(ctx: ExtensionContext): void {
-    if (ownTopic && access.topicsChat) {
-      const current = loadRegistry(warn).threads[String(ownTopic.threadId)];
-      if (current?.pid === process.pid) {
-        claimThread(
-          access.topicsChat,
-          ownTopic.threadId,
-          threadEntry(ctx, process.cwd(), ownTopic.name, current.claimedAt),
-          warn,
-        );
+    const topic = topicFor(loadAccess(warn));
+    if (topic) {
+      const current = loadRegistry(warn).threads[String(topic.threadId)];
+      if (current?.pid === process.pid && matchesConversation(current, ctx)) {
+        const next = threadEntry(ctx, process.cwd(), current.name, current);
+        if (!isDeepStrictEqual(current, next)) refreshThread(topic.chatId, topic.threadId, process.pid, next, warn);
       }
     }
     const dmOwner = loadDmOwner(warn);
     if (dmOwner?.pid === process.pid) {
-      claimDmOwner(threadEntry(ctx, dmOwner.cwd, dmOwner.name, dmOwner.claimedAt), {}, warn);
+      const next = threadEntry(ctx, process.cwd(), topic?.name ?? dmOwner.name, dmOwner);
+      if (!sameSession(dmOwner, next) && hasOtherOwner(next)) parkDmOwner(process.pid, warn);
+      else if (!isDeepStrictEqual(dmOwner, next)) claimDmOwner(next, {}, warn);
     }
   }
 
@@ -979,31 +1171,32 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     currentAccess: Access = loadAccess(warn),
   ): TargetResolution {
     const declines: string[] = [];
+    observeTopicHost(currentAccess.topicsChat);
     const active = outbound.lastTarget();
     if (active) return { target: { ...active, source: "active inbound" }, declines: [] };
     declines.push("nothing inbound this turn");
 
-    if (ownTopic && currentAccess.topicsChat) {
+    const topic = topicFor(currentAccess);
+    if (topic) {
       return {
-        target: { chatId: currentAccess.topicsChat, threadId: ownTopic.threadId, source: "session topic" },
+        target: { chatId: topic.chatId, threadId: topic.threadId, source: "session topic" },
         declines: [],
       };
     }
     declines.push(currentAccess.topicsChat ? "this session owns no topic" : "topics are off");
 
-    const current = ctx ?? lastCtx;
-    const identity = {
-      sessionId: current?.sessionManager?.getSessionId(),
-      sessionFile: current?.sessionManager?.getSessionFile(),
-    };
+    const identity = sessionIdentity(ctx ?? lastCtx);
     const hasIdentity = Boolean(identity.sessionId || identity.sessionFile);
+    // A resumption can recover a stale claim, never a live peer's destination.
+    const belongs = (entry: ThreadEntry): boolean => hasIdentity
+      ? sameSession(entry, identity) && (entry.pid === process.pid || !isAlive(entry.pid))
+      : entry.pid === process.pid;
     if (currentAccess.topicsChat) {
       const registry = loadRegistry(warn);
       if (registry.chatId === currentAccess.topicsChat) {
         const entries = Object.entries(registry.threads);
         for (const [threadId, entry] of entries) {
-          const belongs = hasIdentity ? sameSession(entry, identity) : entry.pid === process.pid;
-          if (belongs) {
+          if (belongs(entry)) {
             return {
               target: { chatId: currentAccess.topicsChat, threadId: Number(threadId), source: "topic registry" },
               declines: [],
@@ -1027,8 +1220,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
 
     const dmOwner = loadDmOwner(warn);
     const dmChat = pairedOwnerId(currentAccess);
-    const ownsDm = dmOwner && (hasIdentity ? sameSession(dmOwner, identity) : dmOwner.pid === process.pid);
-    if (dmOwner && dmChat && ownsDm) return { target: { chatId: dmChat, source: "DM owner" }, declines: [] };
+    if (dmOwner && dmChat && belongs(dmOwner)) return { target: { chatId: dmChat, source: "DM owner" }, declines: [] };
     declines.push(dmOwner === undefined ? "no DM owner pinned" : "DM owner is another session");
     return { declines };
   }
@@ -1049,7 +1241,26 @@ export default function telegramExtension(pi: ExtensionAPI): void {
    * A missing remote topic is forgotten and replaced; otherwise create a topic.
    */
   async function ensureTopic(ctx?: ExtensionContext): Promise<void> {
-    if (!access.topicsChat || !token || ownTopic) return;
+    access = loadAccess(warn);
+    const chatId = access.topicsChat;
+    observeTopicHost(chatId);
+    if (ownTopic && ownTopic.chatId !== chatId) parkTopic();
+    if (!chatId || !token || stopped || ownTopic) return;
+    if (pendingTopic?.chatId === chatId) return pendingTopic.task;
+    const valid = (): boolean => pendingTopic?.task === task && !stopped && loadAccess(warn).topicsChat === chatId;
+    const task = claimTopic(ctx, chatId, valid);
+    pendingTopic = { chatId, task };
+    try {
+      await task;
+    } finally {
+      if (pendingTopic?.task === task) {
+        pendingTopic = undefined;
+        if (!stopped && loadAccess(warn).topicsChat !== chatId) await ensureTopic(ctx);
+      }
+    }
+  }
+
+  async function claimTopic(ctx: ExtensionContext | undefined, chatId: string, valid: () => boolean): Promise<void> {
     // Blast-radius cap (#68): a process launched to BE the daemon is not a
     // conversation and must never own a human-visible topic. `ensureDaemon` now
     // refuses to launch anything that cannot run `daemon.ts`, so this should be
@@ -1060,7 +1271,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     // DM host with forum-topic mode provably off: skip creation (createForumTopic
     // would just fail) and run untopiced with an actionable hint. Only an explicit
     // false blocks — undefined (older server / field absent) still attempts create.
-    if (isDmChat(access.topicsChat) && botHasTopics === false) {
+    if (isDmChat(chatId) && botHasTopics === false) {
       const m = "telegram: your bot's DM forum-topic mode is off — enable it in @BotFather (Bot Settings), then rerun /telegram topics on. Running untopiced for now.";
       warn(m);
       ctx?.ui.notify(m, "warning");
@@ -1072,60 +1283,75 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     let name = basename(cwd);
     try {
       await captureOwnSpace(ctx);
+      if (!valid()) return;
       const sessionNames = loadAccess(warn).topicsNames === "session";
-      name = sessionNames ? desiredTopicName() : sessionTopicTitle(ownAgentName, ownSpace?.label, cwd);
+      const desired = desiredTopicName(sessionNames);
       const r = loadRegistry(warn);
       const sessionId = ctx?.sessionManager.getSessionId();
       const sessionFile = ctx?.sessionManager.getSessionFile();
-      const existing = findAdoptableThread(r, cwd, sessionId, sessionFile);
-      if (existing && (existing[1].pid === process.pid || !isAlive(existing[1].pid))) {
+      const existing = r.chatId === chatId ? findAdoptableThread(r, cwd, sessionId, sessionFile) : undefined;
+      const attach = (threadId: number, previous: ThreadEntry | null): void => {
+        const entry = threadEntry(ctx, cwd, name, previous ?? undefined);
+        if (!claimThread(chatId, threadId, entry, warn, previous)) {
+          throw new Error("this conversation already has an owner or its topic changed");
+        }
+        // No await between publishing a live owner and installing its consumer.
+        // Telegram's welcome message is informational, not the handoff.
+        ownTopic = { chatId, threadId, name };
+        stopWatch = watchRoute(threadId, (message) => processLocal(message), log, undefined,
+          (message, state, detail) => state === "accepted" ? undefined : deliveries.report(message, state, detail));
+        log.info(`[telegram] topic #${threadId} (${name}) claimed in chat ${chatId}`);
+        startTopicNameSync();
+      };
+      if (existing) {
         const threadId = Number(existing[0]);
         name = existing[1].name;
-        claimThread(access.topicsChat, threadId, threadEntry(ctx, cwd, name, existing[1].claimedAt), warn);
+        if (existing[1].tidyingPid && isAlive(existing[1].tidyingPid)) {
+          throw new Error("this conversation's topic is still closing");
+        }
+        if (existing[1].pid !== process.pid && isAlive(existing[1].pid)) {
+          throw new Error("this conversation is already attached to another running session");
+        }
+        if (!isDmChat(chatId)) {
+          await tg(token, "reopenForumTopic", { chat_id: chatId, message_thread_id: threadId }).catch(() => {});
+          if (!valid()) return;
+        }
+        attach(threadId, existing[1]);
         try {
-          // A group-hosted topic may have been parked (closed) by tidy on the last
-          // exit; reopen it. Already-open topics reject with TOPIC_NOT_MODIFIED and a
-          // genuinely deleted one still surfaces via isMissingThreadError below.
-          if (!isDmChat(access.topicsChat)) {
-            await tg(token, "reopenForumTopic", { chat_id: access.topicsChat, message_thread_id: threadId }).catch(() => {});
-          }
           await tg(token, "sendMessage", {
-            chat_id: access.topicsChat,
+            chat_id: chatId,
             message_thread_id: threadId,
             text: `📂 ${name} — omp session reattached (pid ${process.pid})`,
           });
-          ownTopic = { threadId, name };
+          return;
         } catch (err) {
+          if (!valid()) return;
           if (!isMissingThreadError(err)) {
-            claimThread(access.topicsChat, threadId, existing[1], warn);
-            throw err;
+            warn(`could not announce reattachment to topic #${threadId}: ${String(err)}`);
+            return;
           }
-          releaseThread(threadId, process.pid, warn);
+          stopWatch?.();
+          stopWatch = undefined;
+          topicNameSync.stop();
+          ownTopic = undefined;
+          if (!releaseThread(threadId, process.pid, warn, chatId)) return;
           warn(`saved topic #${threadId} no longer exists in Telegram; creating a replacement`);
         }
-      } else if (existing && !sessionNames) {
-        name = `${name}-${process.pid}`;
       }
-      if (!ownTopic) {
-        if (sessionNames) name = availableTopicName(desiredTopicName(), loadRegistry(warn));
-        const topic = await tg<{ message_thread_id: number }>(token, "createForumTopic", { chat_id: access.topicsChat, name });
-        claimThread(access.topicsChat, topic.message_thread_id, threadEntry(ctx, cwd, name), warn);
-        ownTopic = { threadId: topic.message_thread_id, name };
-        await tg(token, "sendMessage", {
-          chat_id: access.topicsChat,
-          message_thread_id: topic.message_thread_id,
-          text: `📂 ${name} — omp session attached (pid ${process.pid})`,
-        }).catch(() => {});
-      }
-      stopWatch = watchRoute(ownTopic.threadId, (message) => processLocal(message), log, undefined,
-        (message, state, detail) => state === "accepted" ? undefined : deliveries.report(message, state, detail));
-      log.info(`[telegram] topic #${ownTopic.threadId} (${ownTopic.name}) claimed in chat ${access.topicsChat}`);
-      startTopicNameSync();
+      name = availableTopicName(desired, loadRegistry(warn), undefined, process.pid, isAlive, sessionNames ? undefined : SPACE_NAME_MAX);
+      const topic = await tg<{ message_thread_id: number }>(token, "createForumTopic", { chat_id: chatId, name });
+      if (!valid()) return;
+      attach(topic.message_thread_id, null);
+      await tg(token, "sendMessage", {
+        chat_id: chatId,
+        message_thread_id: topic.message_thread_id,
+        text: `📂 ${name} — omp session attached (pid ${process.pid})`,
+      }).catch(() => {});
     } catch (err) {
+      if (!valid()) return;
       warn(`could not claim topic: ${String(err)}`);
       ctx?.ui.notify(`telegram: topic claim failed — ${err instanceof TgError ? `${err.code} ${err.message}` : String(err)} (running untopiced)`, "warning");
-      ownTopic = undefined;
-      stopWatch = undefined;
+      if (ownTopic) parkTopic();
     }
   }
 
@@ -1137,25 +1363,24 @@ export default function telegramExtension(pi: ExtensionAPI): void {
    */
   async function tidyOwnTopic(): Promise<void> {
     const a = loadAccess(warn);
-    const threadId = ownTopic?.threadId;
-    if (!a.topicsTidy || threadId == null || !a.topicsChat || !token) return;
-    stopWatch?.();
-    stopWatch = undefined;
-    let mode: "deleted" | "closed";
+    const topic = topicFor(a);
+    const tidy = !!(a.topicsTidy && topic && token);
+    const parked = parkTopic(tidy);
+    if (!tidy || !topic || !parked) return;
+    const { chatId, threadId } = topic;
+    let deleted = false;
     try {
-      mode = await tidyRemoteTopic(bridgeHost.callTelegram, a.topicsChat, threadId);
+      deleted = await tidyRemoteTopic(bridgeHost.callTelegram, chatId, threadId) === "deleted";
     } catch (err) {
-      if (!isMissingThreadError(err)) {
-        warn(`could not tidy topic #${threadId}: ${String(err)}`);
-        return;
+      deleted = isMissingThreadError(err);
+      if (!deleted) warn(`could not tidy topic #${threadId}: ${String(err)}`);
+    }
+    if (deleted) {
+      if (releaseThread(threadId, 0, warn, chatId)) {
+        const registry = loadRegistry(warn);
+        if (registry.chatId === chatId && !registry.threads[String(threadId)]) purgeRouteDir(threadId);
       }
-      mode = "deleted"; // the remote topic is already gone — reconcile local state
-    }
-    if (mode === "deleted") {
-      releaseThread(threadId, process.pid, warn);
-      purgeRouteDir(threadId);
-    }
-    ownTopic = undefined;
+    } else refreshThread(chatId, threadId, 0, { ...parked, tidyingPid: undefined }, warn);
   }
 
 
@@ -1170,11 +1395,16 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       warn,
     });
   }
-  function sessionContextFor(msg: TgMessage): ExtensionContext | undefined {
-    if (!lastCtx) return undefined;
-    if (!access.topicsChat) return lastCtx;
-    if (!ownTopic || msg.message_thread_id !== ownTopic.threadId) return undefined;
-    return lastCtx;
+  function sessionContextFor(msg: TgMessage, cardAction = false): ExtensionContext | undefined {
+    if (!lastCtx || stopped) return undefined;
+    const threadId = messageThreadId(msg);
+    if (threadId == null) {
+      const owner = loadDmOwner(warn);
+      if (cardAction) return ownsClaim(owner, lastCtx) ? lastCtx : undefined;
+      if (access.topicsChat || (owner && !ownsClaim(owner, lastCtx))) return undefined;
+      return lastCtx;
+    }
+    return ownsTopic(access, lastCtx, String(msg.chat.id), threadId) ? lastCtx : undefined;
   }
 
   function startCompact(msg: TgMessage, instructions: string, ctx: ExtensionContext): void {
@@ -1346,10 +1576,17 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     // group-hosted topic that an ordinary group message never gets. Authority
     // is re-derived from freshly loaded state: ownership can have been handed
     // over or revoked between the bridge's check and this dispatch, and the
-    // only target this session may act on is its own claimed topic.
-    const ownTarget = chatId === access.topicsChat && ownTopic != null && msg.message_thread_id === ownTopic.threadId;
-    const cardAuthority = options.cardAction === true && ownerId != null && senderId === ownerId && ownTarget;
-    const owner = cardAuthority || isPairedOwnerDm(senderId, chatId, msg.chat.type, access);
+    // only target this session may act on is its own live topic or DM claim.
+    const ctx = sessionContextFor(msg, options.cardAction);
+    let replyTarget = msg;
+    if (options.cardAction) {
+      if (!ctx || !ownerId || senderId !== ownerId || (chatId !== ownerId && !Object.hasOwn(access.groups, chatId))) return true;
+      if (cmd !== "stop" && cmd !== "model" && cmd !== "thinking" && cmd !== "compact") return true;
+      // The card's route identifies what to control, not where to disclose it.
+      // Never pass a group target to a reply or to the interactive picker.
+      replyTarget = { message_id: msg.message_id, date: msg.date, from: msg.from, chat: { id: Number(ownerId), type: "private" } };
+    }
+    const owner = options.cardAction || isPairedOwnerDm(senderId, chatId, msg.chat.type, access);
     if (access.allowFrom.length > 1) {
       await commandReply(msg, "Control commands are locked because multiple paired users exist. Repair access locally.");
       return true;
@@ -1359,16 +1596,15 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     if (cmd === "stop") {
       if (!owner) {
         await commandReply(msg, "Pair this DM locally before using control commands.", false);
-      } else if (!msg.is_topic_message || msg.message_thread_id == null || !sessionContextFor(msg)) {
-        await commandReply(msg, "Run /stop inside the omp topic you want to stop.", false);
-      } else if (lastCtx && !lastCtx.isIdle()) {
-        lastCtx.abort();
-        await commandReply(msg, "Stopped.", false);
+      } else if (!ctx || (!options.cardAction && messageThreadId(msg) == null)) {
+        await commandReply(replyTarget, "Run /stop inside the omp topic you want to stop.", false);
+      } else if (!ctx.isIdle()) {
+        ctx.abort();
+        await commandReply(replyTarget, "Stopped.", false);
       } else {
-        await commandReply(msg, "Idle — nothing to stop.", false);
+        await commandReply(replyTarget, "Idle — nothing to stop.", false);
       }
     } else if (cmd === "retry") {
-      const ctx = owner ? sessionContextFor(msg) : undefined;
       if (!owner) await commandReply(msg, "Pair this DM locally before using session commands.", false);
       else if (!ctx) await commandReply(msg, "Run /retry inside the session topic that failed to deliver.", false);
       else if (args && args !== "uncertain") await commandReply(msg, "Use /retry, or /retry uncertain to resend uncertain deliveries (which may duplicate a message).", false);
@@ -1377,30 +1613,27 @@ export default function telegramExtension(pi: ExtensionAPI): void {
         await commandReply(msg, `Recovered ${result.sent} delivery(s). Failed: ${result.failed}. Uncertain: ${result.uncertain}.${result.uncertain ? " Check the chat first; /retry uncertain may duplicate a message that already arrived." : ""}`, false);
       }
     } else if (cmd === "compact") {
-      const ctx = owner ? sessionContextFor(msg) : undefined;
       if (!owner) await commandReply(msg, "Pair this DM locally before using session commands.", false);
       else if (!ctx) await commandReply(msg, "Run /compact inside the omp session topic you want to compact.", false);
-      else startCompact(msg, args, ctx);
+      else startCompact(replyTarget, args, ctx);
     } else if (cmd === "model") {
-      const ctx = owner ? sessionContextFor(msg) : undefined;
       if (!owner) await commandReply(msg, "Pair this DM locally before using session commands.", false);
       else if (!ctx) await commandReply(msg, "Run /model inside the omp session topic you want to change.", false);
-      else startModelChange(msg, args, ctx);
+      else startModelChange(replyTarget, args, ctx);
     } else if (cmd === "rename") {
       await handleSessionRename(msg, args, {
         access,
-        ownThreadId: ownTopic?.threadId,
-        hasContext: sessionContextFor(msg) != null,
+        ownThreadId: topicFor(access)?.threadId,
+        hasContext: ctx != null,
         getSessionName: () => pi.getSessionName(),
         setSessionName: (name) => pi.setSessionName(name),
         syncTopicName: checkTopicName,
         reply: (text) => commandReply(msg, text, false),
       });
     } else {
-      const ctx = owner ? sessionContextFor(msg) : undefined;
       if (!owner) await commandReply(msg, "Pair this DM locally before using session commands.", false);
       else if (!ctx) await commandReply(msg, "Run /thinking inside the omp session topic you want to change.", false);
-      else startThinkingChange(msg, args, ctx);
+      else startThinkingChange(replyTarget, args, ctx);
     }
     return true;
   }
@@ -1437,8 +1670,9 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     const reg = loadRegistry(warn);
     const liveSessions = Object.values(reg.threads).filter((e) => isAlive(e.pid)).length;
     const dmMode = a.topicsChat && isDmChat(a.topicsChat) ? ` · DM topic-mode: ${botHasTopics === undefined ? "?" : botHasTopics ? "on" : "off"}` : "";
+    const topic = topicFor(a);
     lines.push(
-      `Topics: ${a.topicsChat ?? "off"}${ownTopic ? ` · this session: #${ownTopic.threadId} (${ownTopic.name})` : ""}${dmMode} · sessions: ${liveSessions}/${Object.keys(reg.threads).length}`,
+      `Topics: ${a.topicsChat ?? "off"}${topic ? ` · this session: #${topic.threadId} (${topic.name})` : ""}${dmMode} · sessions: ${liveSessions}/${Object.keys(reg.threads).length}`,
     );
     lines.push(dmOwnerStatus());
     try {
@@ -1556,9 +1790,16 @@ export default function telegramExtension(pi: ExtensionAPI): void {
         label: "Daemon",
         run: () => {
           const state = readDaemonState();
-          return `Daemon: ${state && daemonAlive(state)
-            ? `pid ${state.pid} · v${state.version} · alive`
-            : daemonDisableReason(currentAccess, currentToken) ?? (state ? `pid ${state.pid} · dead` : "not running")}`;
+          if (state && daemonAlive(state)) {
+            const mismatch = state.backend && state.backend !== backend.kind
+              ? ` · Herdr backend: ${state.backend} (this session: ${backend.kind})`
+              : "";
+            const unverified = state.backend === "core" && state.coreVerified === false
+              ? " · terminal control unavailable: restart the daemon from a live Herdr App terminal with /telegram daemon restart"
+              : "";
+            return `Daemon: pid ${state.pid} · v${state.version} · alive${mismatch}${unverified}`;
+          }
+          return `Daemon: ${daemonDisableReason(currentAccess, currentToken) ?? (state ? `pid ${state.pid} · dead` : "not running")}`;
         },
       },
       {
@@ -1591,9 +1832,9 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       },
       {
         label: "Herdr",
-        run: async () => {
-          const spaces = await listControlSpaces();
-          return `Herdr: HERDR_ENV ${process.env.HERDR_ENV === "1" ? "set" : "unset"} · ${spaces.length} spaces`;
+        run: () => {
+          const daemon = readDaemonState();
+          return backend.doctor(daemon && daemonAlive(daemon) ? daemon.coreServerId : undefined);
         },
       },
       {
@@ -1629,7 +1870,8 @@ export default function telegramExtension(pi: ExtensionAPI): void {
 
   /** Label the resolved notify destination with the same topic-first precedence as {@link notifyTarget}. */
   function notifyChatLabel(a: Access): string {
-    if (ownTopic && a.topicsChat) return `topic #${ownTopic.threadId}`;
+    const topic = topicFor(a);
+    if (topic) return `topic #${topic.threadId}`;
     if (a.notifyChat) return `chat ${a.notifyChat}`;
     return "no target";
   }
@@ -1651,7 +1893,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       return;
     }
     if (v === "off" || v === "away" || v === "always") {
-      if (v !== "off" && !a.notifyChat && !(ownTopic && a.topicsChat)) {
+      if (v !== "off" && !a.notifyChat && !topicFor(a)) {
         ctx.ui.notify("telegram: notify needs a target — run /telegram topics on (per-project threads) or /telegram notify <chat>", "warning");
         return;
       }
@@ -1705,6 +1947,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   }
 
   async function cmdTopics(ctx: ExtensionContext, arg: string): Promise<void> {
+    const epoch = routeEpoch;
     const v = arg.trim();
     let a = loadAccess(warn);
     access = a;
@@ -1738,24 +1981,27 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       return;
     }
     if (v === "off") {
-      topicNameSync.stop();
-      stopWatch?.();
-      stopWatch = undefined;
-      if (a.topicsTidy && ownTopic && a.topicsChat && token) {
-        const tid = ownTopic.threadId;
-        await tidyRemoteTopic(bridgeHost.callTelegram, a.topicsChat, tid).catch((err) => warn(`could not tidy topic #${tid}: ${String(err)}`));
-        purgeRouteDir(tid);
-      }
-      if (ownTopic) releaseThread(ownTopic.threadId, process.pid);
-      ownTopic = undefined;
+      const tidy = tidyOwnTopic();
       access = a = updateAccess((current) => { current.topicsChat = undefined; }, warn);
+      observeTopicHost(undefined);
+      if (token && !stopped) {
+        watchPlacement();
+        await captureOwnSpace(ctx);
+        if (epoch === routeEpoch && !loadAccess(warn).topicsChat) {
+          refreshTopicClaim(ctx);
+          await updateSessionStatus(ctx);
+        }
+      }
+      await tidy;
       ensureDaemon(warn);
       ctx.ui.notify("telegram: topics off", "info");
       return;
     }
     // Persist the host, then claim this session's topic (shared by `on` + raw id).
     const enable = async (chatId: string, where: string): Promise<void> => {
+      if (ownTopic && ownTopic.chatId !== chatId) parkTopic();
       access = a = updateAccess((current) => { current.topicsChat = chatId; }, warn);
+      observeTopicHost(chatId);
       ensureDaemon(warn);
       ctx.ui.notify(`telegram: topics on in ${where} — claiming this session's topic`, "info");
       if (!token) {
@@ -1773,10 +2019,13 @@ export default function telegramExtension(pi: ExtensionAPI): void {
           log.debug(`[telegram] getMe refresh failed: ${String(err)}`);
         }
       }
+      if (epoch !== routeEpoch || loadAccess(warn).topicsChat !== chatId) return;
       await ensureTopic(ctx);
+      if (epoch !== routeEpoch) return;
       if (poller.running) await ensureControlTopic(ctx);
+      if (epoch !== routeEpoch) return;
       await updateSessionStatus(ctx);
-      if (ownTopic) ctx.ui.notify(`telegram: topic #${ownTopic.threadId} (${ownTopic.name}) claimed`, "info");
+      if (epoch === routeEpoch && ownTopic) ctx.ui.notify(`telegram: topic #${ownTopic.threadId} (${ownTopic.name}) claimed`, "info");
     };
     if (v === "on") {
       // Auto-host in the operator's own DM — no chat_id typing. A DM's chat_id is
@@ -1790,7 +2039,8 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       await enable(v, `chat ${v}`);
       return;
     }
-    const owned = ownTopic ? ` · this session: #${ownTopic.threadId} (${ownTopic.name})` : "";
+    const topic = topicFor(a);
+    const owned = topic ? ` · this session: #${topic.threadId} (${topic.name})` : "";
     if (!a.topicsChat) return ctx.ui.notify("usage: /telegram topics on | <chat_id> | off | tidy on|off | names session|space", "info");
     const dmMode = isDmChat(a.topicsChat) ? ` · DM forum-topic mode: ${botHasTopics === undefined ? "unknown" : botHasTopics ? "on" : "off"}` : "";
     ctx.ui.notify(`telegram: topicsChat = ${a.topicsChat}${owned}${dmMode} · tidy: ${a.topicsTidy ? "on" : "off"} · names: ${a.topicsNames ?? "space"} · control: ${a.controlThreadId != null ? `#${a.controlThreadId}` : "not attached"}`, "info");
@@ -1816,6 +2066,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       format: T.Optional(T.Union([T.Literal("text"), T.Literal("markdown")], { description: "text or markdown; default markdown" })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      if (stopped || excluded(ctx)) return errorResult("Telegram is disabled for this session");
       const p = params as SendParams;
       try {
         const currentAccess = loadAccess(warn);
@@ -1857,7 +2108,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     // Agent-initiated custom turns (including conductor ticks) bypass
     // before_agent_start. A daemon profile therefore keeps its only interactive
     // operator surface active for the session lifetime, not just user prompts.
-    defaultInactive: !daemonAskEnabled(loadAccess(warn)),
+    defaultInactive: !daemonAskEnabled(access),
     parameters: T.Object({
       questions: T.Array(
         T.Object({
@@ -1879,6 +2130,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
+      if (stopped || excluded(ctx)) return errorResult("Telegram is disabled for this session");
       const p = params as AskParams;
       const questions: PromptQuestion[] = p.questions.map((q) => ({ ...q, options: q.options ?? [] }));
       const canTerminal = ctx?.hasUI === true && typeof ctx.ui?.askDialog === "function";
@@ -2041,6 +2293,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       emoji: T.String({ description: "A single whitelist emoji" }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      if (stopped || excluded(ctx)) return errorResult("Telegram is disabled for this session");
       const p = params as ReactParams;
       try {
         const currentAccess = loadAccess(warn);
@@ -2108,7 +2361,8 @@ export default function telegramExtension(pi: ExtensionAPI): void {
         groups: () => Object.keys(loadAccess(warn).groups),
       }),
     handler: async (args, ctx) => {
-      lastCtx = ctx;
+      if (excluded(ctx)) return;
+      if (ctx.sessionManager) lastCtx = ctx;
       const parts = args.trim().length > 0 ? args.trim().split(/\s+/) : [];
       const sub = parts[0] ?? "status";
       const rest = parts.slice(1);
@@ -2128,24 +2382,31 @@ export default function telegramExtension(pi: ExtensionAPI): void {
           await cmdRetry(ctx, rest);
           break;
         case "on":
+          stopped = false;
           access = updateAccess((current) => { current.enabled = true; }, warn);
           ensureDaemon(warn);
           await startBot(ctx, true);
+          if (!stopped && lastCtx) await updateSessionStatus(lastCtx, undefined, true);
           await syncDaemonAskTool(access);
           break;
-        case "off":
-          await inbound.flush();
+        case "off": {
           access = updateAccess((current) => { current.enabled = false; }, warn);
+          stopRouting();
+          parkTopic();
           ensureDaemon(warn);
+          await inbound.flush().catch((err) => warn(`pending delivery failed while stopping: ${String(err)}`));
+          await restorePromptTools();
           await stopBot();
           await syncDaemonAskTool(access);
           ctx.ui.notify("telegram: bridge stopped", "info");
           break;
+        }
         case "notify":
           cmdNotify(ctx, arg);
           break;
         case "own":
           cmdOwn(ctx, arg);
+          if (token && (arg === "" || arg === "clear")) await updateSessionStatus(ctx);
           break;
         case "topics":
           await cmdTopics(ctx, arg);
@@ -2159,6 +2420,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   pi.registerCommand("away", {
     description: "Toggle Telegram away mode — mirror ask prompts + idle pings to Telegram",
     handler: async (_args, ctx) => {
+      if (excluded(ctx)) return;
       lastCtx = ctx;
       const a = loadAccess(warn);
       if (a.notifyMode) {
@@ -2168,7 +2430,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
         ctx.ui.notify("telegram: notify off — ask prompts and pings stay on this terminal", "info");
         return;
       }
-      if (!a.notifyChat && !(ownTopic && a.topicsChat)) {
+      if (!a.notifyChat && !topicFor(a)) {
         ctx.ui.notify("telegram: away needs a target — run /telegram topics on or /telegram notify <chat_id>", "warning");
         return;
       }
@@ -2179,20 +2441,25 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_e, ctx) => {
-    if (isTaskSubagent(ctx, pi.getActiveTools())) {
-      await restorePromptTools(true);
+    if (excluded(ctx)) {
+      if (!lastCtx) await restorePromptTools(true);
       return;
     }
     lastCtx = ctx;
+    const epoch = routeEpoch;
     await promptController.pruneExpired().catch((err) => warn(`prompt cleanup failed: ${String(err)}`));
     access = loadAccess(warn);
     if (bridgeEnabled(access)) {
       await pruneInbox(statePath("inbox")).catch((err) => warn(`inbox cleanup failed: ${String(err)}`));
-      await startBot(ctx);
-      await updateSessionStatus(ctx, "idle");
+      if (stopped) return;
+      await startBot(lastCtx);
+      // The first DM pin may have landed after navigation published its status.
+      if (epoch === routeEpoch) await updateSessionStatus(ctx, "idle");
+      else if (!stopped && lastCtx) await updateSessionStatus(lastCtx, undefined, true);
     }
   });
   pi.on("input", (event, ctx) => {
+    if (excluded(ctx)) return;
     // `away` tracks the human at this terminal: submitting a prompt or command
     // to the main session fires an interactive `input` event, so treat that as
     // "they're back" and disarm. A phone reply (source "extension") or an rpc
@@ -2210,14 +2477,15 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     ctx.ui.notify("telegram: away off — you're back at the terminal, runs stay on-screen (run /away to re-arm)", "info");
   });
   pi.on("before_agent_start", async (event, ctx) => {
-    runLifecycle.begin();
-    await updateSessionStatus(ctx, "running");
-    const telegramTarget = parseTelegramPromptTarget(event.prompt);
-    const a = loadAccess(warn);
-    if (isTaskSubagent(ctx, pi.getActiveTools())) {
-      await restorePromptTools(true);
+    if (stopped || excluded(ctx)) {
+      if (!lastCtx) await restorePromptTools(true);
       return;
     }
+    lastCtx = ctx;
+    runLifecycle.begin();
+    const epoch = routeEpoch;
+    const telegramTarget = parseTelegramPromptTarget(event.prompt);
+    const a = loadAccess(warn);
     // The shared daemon can inject a Telegram turn into a resumed session that
     // is not configured to start its own bridge. That source is already live;
     // recover the token needed to answer its authorized sender.
@@ -2241,6 +2509,9 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       access = a;
       await startBot(ctx);
     }
+    if (stopped || epoch !== routeEpoch) return;
+    await updateSessionStatus(ctx, "running");
+    if (stopped || epoch !== routeEpoch) return;
     // Terminal-originated turn while away/always: route `ask` to Telegram too,
     // reusing the same swap. buildPromptTarget returns undefined (leaving native
     // `ask` untouched) when there is no answerable owner destination.
@@ -2251,7 +2522,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     // beside a native `ask` nobody would ever answer, and gave the turn no
     // instruction about which to reach for.
     if (!target && (a.notifyMode === "away" || a.notifyMode === "always" || a.profile === "daemon")) {
-      const own = ownTopic && a.topicsChat ? { chatId: a.topicsChat, threadId: ownTopic.threadId } : undefined;
+      const own = topicFor(a);
       target = buildPromptTarget(notifyTarget(false, a, token.length > 0, own), a);
     }
     // Mounting is discovery, not enforcement: whenever the bridge can reach the
@@ -2281,12 +2552,13 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     };
   });
   pi.on("tool_approval_requested", (event, ctx) => {
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     waitingInputs.add(event.toolCallId);
     void updateSessionStatus(ctx, "waiting");
     const currentAccess = loadAccess(warn);
-    const ownTarget =
-      ownTopic && currentAccess.topicsChat ? { chatId: currentAccess.topicsChat, threadId: ownTopic.threadId } : undefined;
+    const ownTarget = topicFor(currentAccess);
+    observeTopicHost(currentAccess.topicsChat);
     const target = approvalPingTarget(
       outbound.isActive(),
       outbound.lastTarget(),
@@ -2327,6 +2599,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     pendingApprovals.set(event.toolCallId, pending);
   });
   pi.on("tool_approval_resolved", (event, ctx) => {
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     waitingInputs.delete(event.toolCallId);
     void updateSessionStatus(ctx, "running");
@@ -2350,13 +2623,14 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     }).catch(() => {});
   });
   pi.on("tool_execution_start", (event, ctx) => {
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     if (event.toolName === "ask" || event.toolName === "telegram_ask") waitingInputs.add(event.toolCallId);
     void updateSessionStatus(ctx, "running");
     if (event.toolName !== "ask") return;
     const currentAccess = loadAccess(warn);
-    const ownTarget =
-      ownTopic && currentAccess.topicsChat ? { chatId: currentAccess.topicsChat, threadId: ownTopic.threadId } : undefined;
+    const ownTarget = topicFor(currentAccess);
+    observeTopicHost(currentAccess.topicsChat);
     const target = approvalPingTarget(
       outbound.isActive(),
       outbound.lastTarget(),
@@ -2370,13 +2644,15 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     );
   });
   pi.on("tool_execution_end", (event, ctx) => {
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     waitingInputs.delete(event.toolCallId);
     void updateSessionStatus(ctx, "running");
     if (event.toolName !== "ask") return;
     blockedPings.end(event.toolCallId);
   });
-  pi.on("message_start", (event) => {
+  pi.on("message_start", (event, ctx) => {
+    if (stopped || excluded(ctx)) return;
     if (event.message.role !== "user") return;
     const { content } = event.message;
     let target = typeof content === "string" ? parseTelegramPromptTarget(content) : undefined;
@@ -2396,6 +2672,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     outbound.markActive(target.chatId, target.threadId);
   });
   pi.on("message_update", (e, ctx) => {
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     outbound.onMessageUpdate(e.message);
   });
@@ -2424,85 +2701,142 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   }
 
   pi.on("turn_end", async (e, ctx) => {
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     await outbound.onTurnEnd(e.message).catch((err) => reportUndeliveredReply(ctx, err));
   });
 
   pi.on("auto_retry_start", async (event, ctx) => {
-    if (isTaskSubagent(ctx, pi.getActiveTools())) return;
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     await runLifecycle.retryStarted(event);
   });
   pi.on("auto_retry_end", async (event, ctx) => {
-    if (isTaskSubagent(ctx, pi.getActiveTools())) return;
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     await runLifecycle.retryEnded(event);
   });
   pi.on("retry_fallback_applied", async (event, ctx) => {
-    if (isTaskSubagent(ctx, pi.getActiveTools())) return;
+    if (excluded(ctx)) return;
     lastCtx = ctx;
     await runLifecycle.fallbackApplied(event);
   });
-  pi.on("agent_end", async (event, ctx) => {
-    if (isTaskSubagent(ctx, pi.getActiveTools())) return;
-    void syncTopicName(true).catch((err) => warn(`topic name check failed: ${String(err)}`));
-    if (event.willContinue) return;
-    lastCtx = ctx;
+  function clearPendingInputs(): void {
     for (const pending of pendingApprovals.values()) clearTimeout(pending.timer);
     pendingApprovals.clear();
     waitingInputs.clear();
     blockedPings.clear();
+  }
+
+  pi.on("agent_end", async (event, ctx) => {
+    if (stopped || excluded(ctx)) return;
+    void syncTopicName(true, ctx).catch((err) => warn(`topic name check failed: ${String(err)}`));
+    if (event.willContinue) return;
+    lastCtx = ctx;
+    clearPendingInputs();
+    const epoch = routeEpoch;
     await runLifecycle
       .end(event, async () => {
         await restorePromptTools();
-        await captureOwnSpace(ctx);
+        if (backend.kind !== "core") await captureOwnSpace(ctx);
+        if (stopped || epoch !== routeEpoch) return undefined;
         refreshTopicClaim(ctx);
         const current = loadAccess(warn);
-        return ownTopic && current.topicsChat ? { chatId: current.topicsChat, threadId: ownTopic.threadId } : undefined;
+        return topicFor(current);
       })
       .catch((err) => reportUndeliveredReply(ctx, err));
-    await updateSessionStatus(ctx, "idle");
+    if (epoch === routeEpoch) await updateSessionStatus(ctx, "idle");
   });
-  pi.on("session_switch", async (_e, ctx) => {
+
+  function matchesConversation(entry: ThreadEntry, ctx: ExtensionContext): boolean {
+    return (!entry.sessionId && !entry.sessionFile) || sameSession(entry, sessionIdentity(ctx));
+  }
+
+  /** Keep exact history for re-adoption without routing it to this process. */
+  function parkTopic(tidy = false): ThreadEntry | undefined {
+    let parked: ThreadEntry | undefined;
+    pendingTopic = undefined;
+    topicNameSync.stop();
+    stopWatch?.();
+    stopWatch = undefined;
+    if (ownTopic) {
+      const { chatId, threads } = loadRegistry(warn);
+      const entry = threads[String(ownTopic.threadId)];
+      if (chatId === ownTopic.chatId && entry?.pid === process.pid) {
+        const detached = { ...entry, pid: 0, tidyingPid: tidy ? process.pid : undefined };
+        if (refreshThread(chatId, ownTopic.threadId, process.pid, detached, warn)) parked = detached;
+      }
+    }
+    ownTopic = undefined;
+    syncedTopicName = undefined;
+    ownSpace = undefined;
+    classicAgentName = undefined;
+    return parked;
+  }
+
+  function stopRouting(): void {
+    stopped = true;
+    routeSession = undefined;
+    routeEpoch++;
+    pollingEpoch++;
+    poller.stop();
+    clearInterval(lockRetryTimer);
+    lockRetryTimer = undefined;
+    clearPendingInputs();
+    stopDmWatch?.();
+    stopDmWatch = undefined;
+    removeSessionStatus(process.pid);
+    parkDmOwner(process.pid, warn);
+  }
+
+  async function sessionBoundary(ctx: ExtensionContext): Promise<void> {
+    if (stopped || excluded(ctx)) return;
     lastCtx = ctx;
+    clearPendingInputs();
+    access = loadAccess(warn);
+    const dm = loadDmOwner(warn);
+    // Detach A before any asynchronous work for B. Same-file tree navigation
+    // can keep the live route even while the welcome post is pending.
+    const previous = routeSession;
+    routeSession = sessionIdentity(ctx);
+    if (!previous || !sameSession(previous, routeSession) || (pendingTopic && pendingTopic.chatId !== access.topicsChat) ||
+        (ownTopic && !ownsTopic(access, ctx, ownTopic.chatId, ownTopic.threadId)) ||
+        (dm?.pid === process.pid && !matchesConversation(dm, ctx))) {
+      routeEpoch++;
+      removeSessionStatus(process.pid);
+      parkTopic();
+      refreshTopicClaim(ctx);
+    }
+    const epoch = routeEpoch;
     await restorePromptTools();
+    if (epoch !== routeEpoch) return;
     await outbound.onSessionBoundary();
-    await captureOwnSpace(ctx);
+    if (epoch !== routeEpoch) return;
+    if (!ownTopic && token && access.topicsChat && bridgeEnabled(access)) await ensureTopic(ctx);
+    else await captureOwnSpace(ctx);
+    if (epoch !== routeEpoch) return;
+    if (!ownTopic && token && bridgeEnabled(access)) watchPlacement();
     refreshTopicClaim(ctx);
+    checkTopicName();
     await updateSessionStatus(ctx, ctx.isIdle?.() === false ? "running" : "idle");
-  });
-  pi.on("session_branch", async (_e, ctx) => {
-    lastCtx = ctx;
-    await restorePromptTools();
-    await outbound.onSessionBoundary();
-    await captureOwnSpace(ctx);
-    refreshTopicClaim(ctx);
-    await updateSessionStatus(ctx, ctx.isIdle?.() === false ? "running" : "idle");
-  });
-  pi.on("session_tree", async (_e, ctx) => {
-    lastCtx = ctx;
-    await restorePromptTools();
-    await outbound.onSessionBoundary();
-    await captureOwnSpace(ctx);
-    refreshTopicClaim(ctx);
-    await updateSessionStatus(ctx, ctx.isIdle?.() === false ? "running" : "idle");
-  });
+  }
+
+  pi.on("session_switch", (_e, ctx) => sessionBoundary(ctx));
+  pi.on("session_branch", (_e, ctx) => sessionBoundary(ctx));
+  pi.on("session_tree", (_e, ctx) => sessionBoundary(ctx));
   pi.on("session_shutdown", async (_e, ctx) => {
     // A task child shares this process's pid and lock nonce but never started a
     // bridge. Its cleanup would release the parent's poll lock, repoint the DM
     // owner at the ended child, and drop the parent's session status (#83).
-    if (isTaskSubagent(ctx, pi.getActiveTools())) return;
-    topicNameSync.stop();
-    poller.stop();
-    stopWatch?.();
-    stopDmWatch?.();
-    await inbound.flush();
-    await restorePromptTools();
-    await captureOwnSpace(ctx);
+    if (stopped || excluded(ctx)) return;
+    // The host PID can outlive the extension. Publish the last known file
+    // synchronously and park every route before waiting for network or CLI I/O.
     refreshTopicClaim(ctx);
-    await tidyOwnTopic();
-    await poller.done();
+    stopRouting();
+    const tidy = tidyOwnTopic();
+    await inbound.flush().catch((err) => warn(`pending delivery failed during shutdown: ${String(err)}`));
+    await restorePromptTools();
+    await tidy;
     await stopBot();
-    removeSessionStatus(process.pid);
   });
 }

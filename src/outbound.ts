@@ -227,6 +227,11 @@ export class Outbound {
     return this.#lastTarget;
   }
 
+  /** A host switch invalidates its cached tool default, not unrelated inbound chats. */
+  forgetTopicHost(chatId: string): void {
+    if (this.#lastTarget?.chatId === chatId) this.#lastTarget = undefined;
+  }
+
   /** Chats with a live Telegram turn (normal replies route here). */
   activeTargets(): Array<{ chatId: string; threadId?: number }> {
     const targets: Array<{ chatId: string; threadId?: number }> = [];
@@ -420,6 +425,7 @@ export class Outbound {
       }
     }
     this.#active.clear();
+    this.#lastTarget = undefined;
   }
 
   async shutdown(): Promise<void> {
@@ -430,6 +436,7 @@ export class Outbound {
     }
     this.#chats.clear();
     this.#active.clear();
+    this.#lastTarget = undefined;
   }
 
   // ---- model-tool helpers ------------------------------------------------

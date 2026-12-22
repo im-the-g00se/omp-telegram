@@ -5,6 +5,7 @@ import { isAlive, loadRegistry, renameThread, type ThreadRegistry } from "./topi
 
 /** Display cap, including the ellipsis and any live-owner suffix (Telegram allows 128). */
 export const TOPIC_NAME_MAX = 32;
+export const SPACE_NAME_MAX = 128;
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 function prefix(value: string, max: number): string {
@@ -46,13 +47,18 @@ export function availableTopicName(
   alive: (pid: number) => boolean = isAlive,
   maxLength = TOPIC_NAME_MAX,
 ): string {
+  // Concurrent creates may have chosen the same free name before Telegram
+  // assigned thread IDs. Keep the first one stable; only later owners edit.
+  const current = threadId == null ? undefined : registry.threads[String(threadId)];
   const occupied = (name: string): boolean => Object.entries(registry.threads).some(
-    ([id, entry]) => Number(id) !== threadId && entry.name === name && alive(entry.pid),
+    ([id, entry]) => Number(id) !== threadId && entry.name === name && alive(entry.pid) &&
+      (threadId == null || current?.name !== name || Number(id) < threadId),
   );
+  desired = fit(desired, maxLength);
   if (!occupied(desired)) return desired;
   for (let attempt = 1; ; attempt++) {
     const suffix = `-${pid}${attempt === 1 ? "" : `-${attempt}`}`;
-    const base = Number.isFinite(maxLength) ? fit(desired, maxLength - Array.from(suffix).length) : desired;
+    const base = fit(desired, maxLength - Array.from(suffix).length);
     const name = `${base}${suffix}`;
     if (!occupied(name)) return name;
   }
@@ -63,21 +69,25 @@ export interface NamedTopic {
   name: string;
 }
 
+/** Unlike a classic space, a Core terminal can be renamed while omp is idle. */
+type NameMode = "session" | "space" | "core";
+
 /** Detached from routing; one request at a time and one warning per failed name. */
 export class TopicNameSync {
   #pending = false;
   #warned = new Set<string>();
   #timer: NodeJS.Timeout | undefined;
-  #mode: "session" | "space" = "session";
+  #mode: NameMode = "session";
   #spaceSettled = false;
   #settingsWatcher: FSWatcher | undefined;
+  #settingsCatchUp: NodeJS.Timeout | undefined;
   #check: (() => void) | undefined;
 
   get running(): boolean {
     return this.#timer !== undefined;
   }
 
-  configure(mode: "session" | "space", check: () => void): void {
+  configure(mode: NameMode, check: () => void): void {
     if (mode !== this.#mode) this.#spaceSettled = false;
     this.#mode = mode;
     this.#check = check;
@@ -103,6 +113,10 @@ export class TopicNameSync {
         if (name?.toString() === "access.json") check();
       });
       this.#settingsWatcher.on("error", (err) => log.warn(`[telegram] topic names settings watch failed: ${String(err)}`));
+      // As with watchRoute, FSEvents can miss an atomic replacement while
+      // the stream starts. Reconcile once, including settled space topics.
+      this.#settingsCatchUp = setTimeout(check, 100);
+      this.#settingsCatchUp.unref();
     } catch (err) {
       log.warn(`[telegram] topic names settings watch failed: ${String(err)}`);
     }
@@ -112,6 +126,8 @@ export class TopicNameSync {
     this.#stopTimer();
     this.#settingsWatcher?.close();
     this.#settingsWatcher = undefined;
+    clearTimeout(this.#settingsCatchUp);
+    this.#settingsCatchUp = undefined;
     this.#spaceSettled = false;
   }
 
@@ -129,11 +145,12 @@ export class TopicNameSync {
     try {
       // The cheap in-memory check is done by the caller. Only changed names and
       // retries read the registry, and only the still-owned thread is editable.
-      const registry = loadRegistry();
-      const entry = registry.threads[String(topic.threadId)];
-      if (registry.chatId !== chatId || entry?.pid !== process.pid) return false;
-      name = availableTopicName(desired, registry, topic.threadId, process.pid, isAlive, mode === "space" ? Infinity : TOPIC_NAME_MAX);
-      if (entry.name !== name) {
+      for (let attempt = 0; ; attempt++) {
+        const registry = loadRegistry();
+        const entry = registry.threads[String(topic.threadId)];
+        if (registry.chatId !== chatId || entry?.pid !== process.pid) return false;
+        name = availableTopicName(desired, registry, topic.threadId, process.pid, isAlive, mode === "session" ? TOPIC_NAME_MAX : SPACE_NAME_MAX);
+        if (!attempt && entry.name === name) break;
         try {
           await withRateLimit(() => callTelegram("editForumTopic", {
             chat_id: chatId,
@@ -143,7 +160,10 @@ export class TopicNameSync {
         } catch (err) {
           if (!(err instanceof TgError && /TOPIC_NOT_MODIFIED/i.test(err.message))) throw err;
         }
-        if (!renameThread(chatId, topic.threadId, process.pid, name)) return false;
+        if (renameThread(chatId, topic.threadId, process.pid, name)) break;
+        // A concurrent edit won the name while this request was in flight.
+        // Recompute once against its committed claim; never retry the old name.
+        if (attempt || this.#mode !== mode) return false;
       }
       topic.name = name;
       if (mode === "space" && this.#mode === mode) {

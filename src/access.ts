@@ -24,6 +24,8 @@ export type GroupPolicy = { requireMention: boolean; allowFrom: string[] };
 export type Access = {
   /** Autostart the bot on session_start (default false). */
   enabled: boolean;
+  /** Exclude task subagents and external worker processes unless explicitly disabled. */
+  filterSubagents?: boolean;
   /** DM handling. Default "pairing". */
   dmPolicy: "pairing" | "allowlist" | "disabled";
   /** Numeric user IDs (as strings) allowed to DM the session. */
@@ -303,6 +305,7 @@ export function loadAccess(warn?: (msg: string) => void): Access {
         : undefined;
     return {
       enabled: parsed.enabled ?? false,
+      filterSubagents: typeof parsed.filterSubagents === "boolean" ? parsed.filterSubagents : undefined,
       dmPolicy: parsed.dmPolicy ?? "pairing",
       allowFrom: Array.isArray(parsed.allowFrom) ? parsed.allowFrom : [],
       groups: parsed.groups ?? {},

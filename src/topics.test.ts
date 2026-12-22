@@ -2,7 +2,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { statePath } from "./access";
+import { defaultAccess, saveAccess, statePath } from "./access";
 import type { TgMessage } from "./api";
 import {
   DM_ROUTE_KEY,
@@ -10,13 +10,18 @@ import {
   ROUTED_TTL_MS,
   type ThreadEntry,
   type ThreadRegistry,
+  claimDmOwner,
   claimThread,
   decideRoute,
   findAdoptableThread,
+  isAlive,
   isResumedOwner,
+  loadDmOwner,
   loadRegistry,
+  parkDmOwner,
   purgeRouteDir,
   readInboundReceipt,
+  refreshThread,
   releaseThread,
   sessionTopicTitle,
   saveRegistry,
@@ -119,6 +124,30 @@ describe("decideRoute", () => {
 });
 
 describe("registry", () => {
+  test("v1 claims coexist with Core metadata and detach only while the same process owns them", () => {
+    const legacy = { pid: process.pid, cwd: "/p", name: "legacy", claimedAt: 1 };
+    const core = { ...legacy, sessionId: "saved", core: { terminalId: "terminal", tabId: "tab", createdMs: 2 } };
+    saveRegistry({ version: 1, chatId: "42", threads: { "7": legacy, "8": core } });
+    const detached = { ...core, pid: 0 };
+    expect(refreshThread("43", 8, process.pid, detached)).toBe(false);
+    expect(refreshThread("42", 8, process.pid + 1, detached)).toBe(false);
+    expect(loadRegistry().threads["8"]).toEqual(core);
+    expect(refreshThread("42", 8, process.pid, detached)).toBe(true);
+    expect(refreshThread("42", 8, process.pid, core)).toBe(false);
+    expect(loadRegistry()).toEqual({ version: 1, chatId: "42", threads: { "7": legacy, "8": detached } });
+    expect(isAlive(0)).toBe(false);
+    expect(isAlive(-1)).toBe(false);
+    expect(staleThreads(loadRegistry(), isAlive)).toEqual([[8, detached]]);
+  });
+
+  test("a new topic host does not inherit thread ids or claims from its predecessor", () => {
+    const entry = { pid: process.pid, cwd: "/p", name: "one", claimedAt: 1 };
+    claimThread("42", 7, entry);
+    expect(decideRoute(topicMsg(), "100", loadRegistry(), process.pid, isAlive)).toEqual({ kind: "unowned", threadId: 7 });
+    claimThread("100", 8, entry);
+    expect(loadRegistry().threads).toEqual({ "8": entry });
+  });
+
   test("claim then load round-trips chat and entry", () => {
     claimThread("100", 7, { pid: 1, cwd: "/proj", name: "proj", claimedAt: 123 });
     const r = loadRegistry();
@@ -126,12 +155,26 @@ describe("registry", () => {
     expect(r.threads["7"]).toEqual({ pid: 1, cwd: "/proj", name: "proj", claimedAt: 123 });
   });
 
-  test("release drops only the owner's entry", () => {
+  test("release compares both the chat and the current owner", () => {
     claimThread("100", 7, { pid: 1, cwd: "/proj", name: "proj", claimedAt: 0 });
-    releaseThread(7, 999); // not the owner — kept for adoption
+    expect(releaseThread(7, 999)).toBe(false);
+    expect(releaseThread(7, 1, undefined, "101")).toBe(false);
     expect(loadRegistry().threads["7"]).toBeDefined();
-    releaseThread(7, 1); // owner — removed
+    expect(releaseThread(7, 1, undefined, "100")).toBe(true);
     expect(loadRegistry().threads["7"]).toBeUndefined();
+  });
+
+  test("parking a DM detaches only the still-current PID and preserves the Classic profile", () => {
+    const owner = { pid: process.pid, cwd: "/proj", name: "proj", claimedAt: 1, sessionId: "saved", profile: "private" };
+    claimDmOwner(owner);
+    parkDmOwner(owner.pid + 1);
+    expect(loadDmOwner()).toEqual(owner);
+    parkDmOwner(owner.pid);
+    expect(loadDmOwner()).toEqual({ ...owner, pid: 0 });
+    const replacement = { ...owner, pid: owner.pid + 1 };
+    claimDmOwner(replacement);
+    parkDmOwner(owner.pid);
+    expect(loadDmOwner()).toEqual(replacement);
   });
 
 
@@ -170,6 +213,7 @@ describe("registry", () => {
     const owner = { ...previous, pid: 2, sessionId: "new-runtime-id" };
     expect(isResumedOwner(previous, owner, () => true)).toBe(true);
     expect(isResumedOwner(previous, { ...owner, sessionFile: "/sessions/other.jsonl" }, () => true)).toBe(false);
+    expect(isResumedOwner(previous, { ...previous, pid: 2, sessionFile: undefined }, () => true)).toBe(false);
   });
 
   test("an identified fresh session does not adopt a same-cwd legacy claim", () => {
@@ -259,6 +303,60 @@ describe("writeRouted / watchRoute", () => {
     dispose();
     expect(got).toHaveLength(0);
     expect(readdirSync(spool)).toContain("tmp-999-1.json");
+  });
+});
+
+describe("bound routed envelopes", () => {
+  const entry = { pid: process.pid, cwd: "/project", name: "work", sessionId: "old", sessionFile: "/project/a.jsonl", claimedAt: 1 };
+  const msg: TgMessage = { message_id: 1, date: 1, chat: { id: 42, type: "private" }, from: { id: 42 }, text: "private" };
+
+  beforeEach(() => {
+    saveAccess({ ...defaultAccess(), enabled: true, allowFrom: ["42"], topicsChat: "42" });
+  });
+
+  test("neither a different DM claim nor a missing file with the same id can read an old envelope", () => {
+    claimDmOwner(entry);
+    writeRouted(DM_ROUTE_KEY, msg);
+    const received: number[] = [];
+    for (const sessionFile of ["/project/b.jsonl", undefined]) {
+      claimDmOwner({ ...entry, sessionFile }, { force: true });
+      watchRoute(DM_ROUTE_KEY, (m) => { received.push(m.message_id); })();
+    }
+    expect(received).toEqual([]);
+    expect(readInboundReceipt(DM_ROUTE_KEY)).toBeUndefined();
+    claimDmOwner({ ...entry, sessionId: "new" }, { force: true });
+    watchRoute(DM_ROUTE_KEY, (m) => { received.push(m.message_id); })();
+    expect(received).toEqual([1]);
+  });
+
+  test("another chat, a stale watcher and a revoked DM cannot take a queued topic message", () => {
+    claimThread("42", 7, entry);
+    writeRouted(7, { ...msg, is_topic_message: true, message_thread_id: 7 });
+    const received: number[] = [];
+    const scan = () => watchRoute(7, (m) => { received.push(m.message_id); })();
+    claimThread("43", 7, entry);
+    saveAccess({ ...defaultAccess(), enabled: true, allowFrom: ["43"], topicsChat: "43" });
+    scan();
+    claimThread("42", 7, { ...entry, pid: 0 });
+    saveAccess({ ...defaultAccess(), enabled: true, allowFrom: ["42"], topicsChat: "42" });
+    scan();
+    claimThread("42", 7, entry);
+    saveAccess({ ...defaultAccess(), enabled: true, allowFrom: ["42"], topicsChat: "42", dmPolicy: "disabled" });
+    scan();
+    expect(received).toEqual([]);
+    expect(readInboundReceipt(7)).toBeUndefined();
+    saveAccess({ ...defaultAccess(), enabled: true, allowFrom: ["42"], topicsChat: "42" });
+    scan();
+    expect(received).toEqual([1]);
+  });
+
+  test("an old unbound payload cannot be adopted by a newly registered owner", () => {
+    writeRouted(7, { ...msg, is_topic_message: true, message_thread_id: 7 });
+    claimThread("42", 7, entry);
+    const received: number[] = [];
+    watchRoute(7, (m) => { received.push(m.message_id); })();
+    expect(received).toEqual([]);
+    expect(readInboundReceipt(7)).toBeUndefined();
   });
 });
 

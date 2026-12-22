@@ -1,11 +1,18 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { type Access, defaultAccess, loadAccess, saveAccess } from "./access";
 import telegramExtension from "./index";
-import { claimDmOwner, loadDmOwner, loadRegistry, saveRegistry, writeRouted } from "./topics";
+import * as bridgeModule from "./bridge";
+import * as herdrModule from "./herdr";
+import { resumeKey } from "./herdr-cli";
+import { InboundDelivery, type ContentBlock } from "./inbound";
+import { TelegramPromptController, type PromptTarget } from "./prompts";
+import { listSessionStatuses, sessionCardCallbackId } from "./session-status";
+import { claimDmOwner, DM_ROUTE_KEY, loadDmOwner, loadRegistry, readInboundReceipt, saveRegistry, writeInboundReceipt, writeRouted } from "./topics";
 
 type EventHandler = (event: unknown, ctx: unknown) => unknown;
 type CommandHandler = (args: string, ctx: unknown) => unknown;
@@ -20,6 +27,7 @@ type Harness = {
   commands: Map<string, { handler: CommandHandler }>;
   handlers: Map<string, EventHandler[]>;
   setActiveCalls: string[][];
+  submitted: ContentBlock[][];
   active: () => string[];
   sessionName: () => string | undefined;
   rename: (name: string) => void;
@@ -33,6 +41,7 @@ function harness(initialTools: string[], activateRegisteredTools = false): Harne
   const commands = new Map<string, { handler: CommandHandler }>();
   const handlers = new Map<string, EventHandler[]>();
   const setActiveCalls: string[][] = [];
+  const submitted: ContentBlock[][] = [];
   let active = [...initialTools];
   let sessionName: string | undefined;
   // Every `T.Xxx(...)` access returns a callable that yields the same stand-in,
@@ -71,7 +80,7 @@ function harness(initialTools: string[], activateRegisteredTools = false): Harne
       setActiveCalls.push([...names]);
     },
     setLabel: () => {},
-    sendUserMessage: () => {},
+    sendUserMessage: (content: ContentBlock[]) => { submitted.push(content); },
     setModel: async () => true,
     getThinkingLevel: () => undefined,
     setThinkingLevel: () => {},
@@ -81,12 +90,12 @@ function harness(initialTools: string[], activateRegisteredTools = false): Harne
   // Structural stand-in for the injected API; the extension only touches the
   // members mocked above during registration and the handlers under test.
   telegramExtension(pi as unknown as ExtensionAPI);
-  return { tools, commands, handlers, setActiveCalls, active: () => active, sessionName: () => sessionName, rename: (name) => { sessionName = name; } };
+  return { tools, commands, handlers, setActiveCalls, submitted, active: () => active, sessionName: () => sessionName, rename: (name) => { sessionName = name; } };
 }
 
 const previousStateDir = process.env.OMP_TELEGRAM_STATE_DIR;
 const previousToken = process.env.TELEGRAM_BOT_TOKEN;
-const previousHerdr = process.env.HERDR_ENV;
+const inherited = new Map<string, string>();
 const packageJson: unknown = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8"));
 if (!packageJson || typeof packageJson !== "object" || !("version" in packageJson) || typeof packageJson.version !== "string") {
   throw new Error("package.json has no string version");
@@ -98,15 +107,21 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "omp-tg-wiring-"));
   process.env.OMP_TELEGRAM_STATE_DIR = dir;
   delete process.env.TELEGRAM_BOT_TOKEN; // a real token in the dev environment must never leak into these tests
-  delete process.env.HERDR_ENV;
+  for (const key of Object.keys(process.env)) {
+    if (!key.startsWith("HC_") && !["HERDR_ENV", "OMP_TELEGRAM", "OMP_TELEGRAM_RESUME", "OMP_TELEGRAM_DAEMON_CHILD", "OMP_TELEGRAM_DM_OWNER"].includes(key)) continue;
+    inherited.set(key, process.env[key]!);
+    delete process.env[key];
+  }
 });
 afterEach(() => {
   if (previousStateDir === undefined) delete process.env.OMP_TELEGRAM_STATE_DIR;
   else process.env.OMP_TELEGRAM_STATE_DIR = previousStateDir;
   if (previousToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
   else process.env.TELEGRAM_BOT_TOKEN = previousToken;
-  if (previousHerdr === undefined) delete process.env.HERDR_ENV;
-  else process.env.HERDR_ENV = previousHerdr;
+  delete process.env.OMP_TELEGRAM;
+  delete process.env.OMP_TELEGRAM_RESUME;
+  for (const [key, value] of inherited) process.env[key] = value;
+  inherited.clear();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -120,7 +135,7 @@ function writeAccess(over: Partial<Access>): void {
  * daemon record for this (live) pid makes startBot skip both the daemon spawn
  * and the getMe/poll launch.
  */
-async function startBridge(h: Harness): Promise<void> {
+async function startBridge(h: Harness, ctx: object = {}): Promise<void> {
   writeFileSync(join(dir, ".env"), "TELEGRAM_BOT_TOKEN=111:wiring-test\n");
   writeFileSync(join(dir, "daemon.json"), JSON.stringify({ pid: process.pid, version: packageVersion, startedAt: Date.now() }));
   await h.handlers.get("session_start")?.[0]?.(
@@ -132,9 +147,825 @@ async function startBridge(h: Harness): Promise<void> {
         getSessionId: () => "session-1",
         getSessionFile: () => "/tmp/session-1.jsonl",
       },
+      ...ctx,
     },
   );
 }
+
+describe("bridge eligibility", () => {
+  test("worker registration defaults off, can be opted in, and never overrides OMP_TELEGRAM=0", async () => {
+    writeAccess({});
+    const main = harness([]);
+    const command = main.commands.get("telegram")!;
+    const ctx = { ui: { notify() {} } };
+    const argc = process.argv.length;
+    try {
+      process.argv.push("--config", "/fixtures/worker.yml", "--append-system-prompt=/fixtures/herdr-worker.md");
+      process.env.OMP_TELEGRAM = "1";
+      expect(harness([]).handlers.size).toBe(0);
+      delete process.env.OMP_TELEGRAM;
+      await command.handler("set filterSubagents off", ctx);
+      expect(loadAccess().filterSubagents).toBe(false);
+      expect(harness([]).handlers.has("session_start")).toBe(true);
+      process.env.OMP_TELEGRAM = "0";
+      writeAccess({ enabled: true, profile: "daemon", filterSubagents: false });
+      const disabled = harness([], true);
+      expect(disabled.handlers.size).toBe(0);
+      expect(disabled.tools.size).toBe(0);
+      expect(disabled.commands.size).toBe(0);
+      delete process.env.OMP_TELEGRAM;
+      writeAccess({ filterSubagents: false });
+      await command.handler("set filterSubagents on", ctx);
+      expect(harness([]).handlers.size).toBe(0);
+    } finally {
+      process.argv.length = argc;
+    }
+  });
+
+  test.each(["session_start", "before_agent_start"])("rejects a redirected resume at %s before polling or publishing", async (event) => {
+    process.env.OMP_TELEGRAM_RESUME = resumeKey("/tmp/session-1.jsonl", "different-id");
+    writeAccess({ enabled: true, allowFrom: ["42"], topicsChat: "42", profile: "daemon" });
+    writeFileSync(join(dir, ".env"), "TELEGRAM_BOT_TOKEN=111:wiring-test\n");
+    writeFileSync(join(dir, "daemon.json"), JSON.stringify({ pid: process.pid, version: packageVersion, startedAt: Date.now() }));
+    const h = harness(["ask"], true);
+    const notices: string[] = [];
+    const ctx = { ui: { notify: (message: string) => notices.push(message) } };
+    const previousFetch = globalThis.fetch;
+    const methods: string[] = [];
+    globalThis.fetch = (async (input) => {
+      methods.push(String(input).split("/").pop()!);
+      return Response.json({ ok: true, result: { message_thread_id: 99 } });
+    }) as typeof fetch;
+    try {
+      await h.handlers.get(event)![0]({ prompt: "local", systemPrompt: [] }, ctx);
+      await h.handlers.get("before_agent_start")![0]({
+        prompt: '<telegram-message from_id="42" chat_id="42" chat_type="private">hi</telegram-message>', systemPrompt: [],
+      }, ctx);
+      expect(notices).toEqual([expect.stringContaining("does not match")]);
+      expect(h.active()).not.toContain("telegram_ask");
+      expect(loadRegistry().threads).toEqual({});
+      expect(loadDmOwner()).toBeUndefined();
+      expect(listSessionStatuses()).toEqual([]);
+      expect(methods).toEqual([]);
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, ctx);
+      globalThis.fetch = previousFetch;
+    }
+  });
+
+  test.each(["sub", "yield"])("%s hooks cannot disturb the parent's prompt, blocked state or routing", async (kind) => {
+    writeAccess({ enabled: true, allowFrom: ["42"], notifyMode: "away", notifyChat: "42" });
+    const h = harness(kind === "yield" ? ["ask", "yield"] : ["ask"]);
+    await startBridge(h);
+    const child = {
+      hasUI: false,
+      ...(kind === "sub" ? { agent: { kind: "sub" } } : {}),
+      sessionManager: { getSessionId: () => "child", getSessionFile: () => "/tmp/child.jsonl" },
+    };
+    const previousFetch = globalThis.fetch;
+    const messages: string[] = [];
+    globalThis.fetch = (async (_input, init) => {
+      messages.push(String(init?.body));
+      return Response.json({ ok: true, result: { message_id: 1 } });
+    }) as typeof fetch;
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const turn = { prompt: "parent", systemPrompt: [] };
+      await h.handlers.get("before_agent_start")![0](turn, {});
+      expect(h.active()).toContain("telegram_ask");
+      await h.handlers.get("before_agent_start")![0](turn, child);
+      await h.handlers.get("input")![0]({ source: "interactive", text: "child" }, child);
+      const ask = { toolName: "ask", toolCallId: "child-ask", args: {} };
+      await h.handlers.get("tool_execution_start")![0](ask, child);
+      await h.handlers.get("tool_approval_requested")![0]({ toolName: "bash", toolCallId: "child-write" }, child);
+      for (const [callback, delay] of timers.mock.calls) if (delay === 2_000) callback();
+      for (const event of ["session_switch", "session_branch", "session_tree", "session_shutdown"]) {
+        await h.handlers.get(event)![0]({}, child);
+      }
+      expect(h.active()).toContain("telegram_ask");
+      expect(loadAccess().notifyMode).toBe("away");
+      expect(loadDmOwner()?.sessionId).toBe("session-1");
+      expect(listSessionStatuses()).toMatchObject([{ sessionId: "session-1", state: "running" }]);
+      const result = await h.tools.get("telegram_send")!.execute("send", { chat_id: "42", text: "child" }, undefined, undefined, child);
+      expect(result.isError).toBe(true);
+      expect(messages).toEqual([]);
+    } finally {
+      timers.mockRestore();
+      await h.handlers.get("session_shutdown")![0]({}, {});
+      globalThis.fetch = previousFetch;
+    }
+  });
+
+  test("filterSubagents off includes a headless task session", async () => {
+    writeAccess({ enabled: true, filterSubagents: false });
+    const h = harness(["yield"]);
+    const ctx = { hasUI: false, agent: { kind: "sub" } };
+    try {
+      await startBridge(h, ctx);
+      expect(loadDmOwner()?.sessionId).toBe("session-1");
+      expect(listSessionStatuses()).toMatchObject([{ sessionId: "session-1" }]);
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, ctx);
+    }
+  });
+});
+
+describe("durable session placement", () => {
+  let previousFetch: typeof fetch;
+  let calls: { method: string; chatId: string; name?: string; threadId?: number; text?: string }[];
+  let onMessage: ((text: string) => void) | undefined;
+  beforeEach(() => {
+    writeAccess({ enabled: true, allowFrom: ["42"], topicsChat: "42", controlThreadId: 98 });
+    calls = [];
+    let nextThreadId = 99;
+    onMessage = undefined;
+    previousFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const method = String(input).split("/").pop()!;
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      calls.push({ method, chatId: body.chat_id, name: body.name, threadId: body.message_thread_id, text: body.text });
+      if (method === "sendMessage") onMessage?.(body.text);
+      const result = method === "createForumTopic" ? { message_thread_id: nextThreadId++ } : { message_id: 7 };
+      return Response.json({ ok: true, result });
+    }) as typeof fetch;
+  });
+  afterEach(() => { globalThis.fetch = previousFetch; });
+
+  test("local navigation after a matching resume parks the old conversation; restart reclaims only its own thread", async () => {
+    process.env.OMP_TELEGRAM_RESUME = resumeKey("/tmp/session-1.jsonl", "session-1");
+    const first = harness([]);
+    const other = { sessionManager: { getSessionId: () => "session-2", getSessionFile: () => "/tmp/session-2.jsonl" } };
+    try {
+      await startBridge(first);
+      const initial = loadRegistry().threads["99"];
+      await first.handlers.get("session_switch")![0]({}, {});
+      expect(loadRegistry().threads["99"]).toEqual(initial);
+      await first.handlers.get("message_start")![0]({
+        message: { role: "user", content: '<telegram-message from_id="42" chat_id="42" chat_type="private" thread_id="77">prior turn</telegram-message>' },
+      }, {});
+      await first.handlers.get("agent_end")![0]({ messages: [] }, {});
+      await first.tools.get("telegram_send")!.execute("send", { text: "same conversation" }, undefined, undefined, {});
+      expect(calls.at(-1)).toMatchObject({ method: "sendMessage", threadId: 77 });
+      await first.handlers.get("session_switch")![0]({}, other);
+      expect(loadRegistry().threads["99"]).toEqual({ ...initial, pid: 0 });
+      expect(loadRegistry().threads["100"]).toMatchObject({ pid: process.pid, sessionId: "session-2" });
+      expect(loadDmOwner()?.sessionId).toBe("session-2");
+      expect(listSessionStatuses()).toMatchObject([{ sessionId: "session-2", threadId: 100 }]);
+      await first.tools.get("telegram_send")!.execute("send", { text: "second" }, undefined, undefined, other);
+      expect(calls.at(-1)).toMatchObject({ method: "sendMessage", threadId: 100 });
+    } finally {
+      await first.handlers.get("session_shutdown")![0]({}, other);
+    }
+    expect(loadRegistry().threads["100"]).toMatchObject({ pid: 0, sessionId: "session-2" });
+    expect(loadDmOwner()).toMatchObject({ pid: 0, sessionId: "session-2", sessionFile: "/tmp/session-2.jsonl" });
+    expect(listSessionStatuses()).toEqual([]);
+    const restarted = harness([]);
+    try {
+      await startBridge(restarted);
+      expect(loadRegistry().threads["99"]).toMatchObject({ pid: process.pid, sessionId: "session-1" });
+      expect(loadDmOwner()).toMatchObject({ pid: 0, sessionId: "session-2" });
+      expect(calls.filter(({ method }) => method === "createForumTopic")).toHaveLength(2);
+    } finally {
+      await restarted.handlers.get("session_shutdown")![0]({}, {});
+    }
+  });
+
+  test.each(["shutdown", "off"])("%s cannot be undone by a late welcome post", async (action) => {
+    const greeting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const respond = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      if (String(input).endsWith("/sendMessage")) {
+        greeting.resolve();
+        await release.promise;
+      }
+      return respond(input, init);
+    }) as typeof fetch;
+    const h = harness([]);
+    const starting = startBridge(h);
+    try {
+      await greeting.promise;
+
+      if (action === "shutdown") await h.handlers.get("session_shutdown")![0]({}, {});
+      else await h.commands.get("telegram")!.handler("off", { ui: { notify() {} } });
+      release.resolve();
+      await starting;
+
+      expect(loadRegistry().threads["99"]).toMatchObject({ pid: 0, sessionId: "session-1" });
+      expect(loadDmOwner()?.pid).not.toBe(process.pid);
+      expect(listSessionStatuses()).toEqual([]);
+      expect(existsSync(join(dir, "bot.lock"))).toBe(false);
+    } finally {
+      release.resolve();
+      await starting;
+      await h.handlers.get("session_shutdown")![0]({}, {});
+    }
+  });
+
+  test("switch detaches the old topic, DM and status before the new topic is created", async () => {
+    const h = harness([]);
+    const creating = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const other = { sessionManager: { getSessionId: () => "B", getSessionFile: () => "/tmp/B.jsonl" } };
+    await startBridge(h);
+    const respond = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      if (String(input).endsWith("/createForumTopic")) {
+        creating.resolve();
+        await release.promise;
+      }
+      return respond(input, init);
+    }) as typeof fetch;
+    const switching = h.handlers.get("session_switch")![0]({}, other);
+    try {
+      await creating.promise;
+
+      expect(loadRegistry().threads["99"]).toMatchObject({ pid: 0, sessionId: "session-1" });
+      expect(loadDmOwner()).toMatchObject({ pid: process.pid, sessionId: "B" });
+      expect(listSessionStatuses()).toEqual([]);
+      release.resolve();
+      await switching;
+      expect(listSessionStatuses()).toMatchObject([{ sessionId: "B", threadId: 100 }]);
+    } finally {
+      release.resolve();
+      await switching;
+      await h.handlers.get("session_shutdown")![0]({}, other);
+    }
+  });
+
+  test.each(["startup", "topics off", "restart"])("switch during Core lookup at %s keeps the new DM and status", async (action) => {
+    if (action !== "topics off") writeAccess({ enabled: true, allowFrom: ["42"] });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let delay = action === "startup";
+    const factory = spyOn(herdrModule, "herdr").mockReturnValue({
+      ...herdrModule.herdr({}), kind: "core",
+      current: async (file) => {
+        if (delay && file === "/tmp/session-1.jsonl") {
+          entered.resolve();
+          await release.promise;
+        }
+        const id = file === "/tmp/B.jsonl" ? "B" : "A";
+        return { workspaceId: id, label: id, terminalIds: ["t1"] };
+      },
+    });
+    const h = harness([]);
+    const a = {
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "session-1", getSessionFile: () => "/tmp/session-1.jsonl" },
+    };
+    const b = { ui: a.ui, sessionManager: { getSessionId: () => "B", getSessionFile: () => "/tmp/B.jsonl" } };
+    const command = h.commands.get("telegram")!;
+    let pending: unknown;
+    try {
+      if (action === "topics off") await startBridge(h);
+      if (action === "restart") {
+        await startBridge(h, b);
+        await command.handler("own clear", b);
+        await command.handler("off", b);
+        await h.handlers.get("session_switch")![0]({}, a);
+      }
+      delay = true;
+
+      pending = action === "startup" ? startBridge(h) : command.handler(action === "restart" ? "on" : "topics off", a);
+      await entered.promise;
+      await h.handlers.get("session_switch")![0]({}, b);
+      release.resolve();
+      await pending;
+
+      expect(loadDmOwner()).toMatchObject({ pid: process.pid, sessionId: "B", workspaceId: "B" });
+      expect(listSessionStatuses()).toMatchObject([{ sessionId: "B", chatId: "42" }]);
+      expect(listSessionStatuses()[0].threadId).toBeUndefined();
+    } finally {
+      release.resolve();
+      await pending;
+      await h.handlers.get("session_shutdown")![0]({}, b);
+      factory.mockRestore();
+    }
+  });
+
+  test("a delayed, rate-limited reattachment notice cannot strand the waiting turn", async () => {
+    const saved = {
+      pid: 0, name: "Saved", cwd: process.cwd(), claimedAt: 1, sessionId: "session-1", sessionFile: "/tmp/session-1.jsonl",
+    };
+    saveRegistry({ version: 1, chatId: "42", threads: { "7": saved } });
+    writeRouted(7, {
+      message_id: 501, date: 1, chat: { id: 42, type: "private" }, from: { id: 42 },
+      is_topic_message: true, message_thread_id: 7, text: "/rename Ready",
+    });
+    const notice = Promise.withResolvers<void>();
+    const renamed = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const respond = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.text?.includes("session reattached")) {
+        notice.resolve();
+        await release.promise;
+        return Response.json({ ok: false, error_code: 429, description: "Too Many Requests" });
+      }
+      if (body.text?.startsWith("Session renamed:")) renamed.resolve();
+      return respond(input, init);
+    }) as typeof fetch;
+    const h = harness([]);
+    const starting = startBridge(h);
+    try {
+      await notice.promise;
+      await renamed.promise;
+      release.resolve();
+      await starting;
+
+      expect(h.sessionName()).toBe("Ready");
+      expect(loadRegistry().threads["7"]).toMatchObject({ pid: process.pid, sessionId: "session-1" });
+      expect(calls.some(({ method }) => method === "createForumTopic")).toBe(false);
+    } finally {
+      release.resolve();
+      await starting;
+      await h.handlers.get("session_shutdown")![0]({}, {});
+    }
+  });
+
+  test("a live process owning the same file keeps its topic and DM pin", async () => {
+    const owner = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    const live = {
+      pid: owner.pid, name: "Live", cwd: process.cwd(), claimedAt: 1, sessionId: "previous", sessionFile: "/tmp/session-1.jsonl",
+    };
+    saveRegistry({ version: 1, chatId: "42", threads: { "7": live } });
+    claimDmOwner(live);
+    const h = harness([]);
+    try {
+      await startBridge(h);
+
+      const result = await h.tools.get("telegram_send")!.execute("send", { text: "not mine" }, undefined, undefined, {
+        sessionManager: { getSessionId: () => "session-1", getSessionFile: () => live.sessionFile },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(loadRegistry().threads).toEqual({ "7": live });
+      expect(loadDmOwner()).toEqual(live);
+      expect(listSessionStatuses()[0]?.threadId).toBeUndefined();
+      expect(calls).toEqual([]);
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, {});
+      owner.kill();
+      await owner.exited;
+    }
+  });
+
+  test("session poll recovery remains fenced after stopping and reacquiring the same PID's lock", async () => {
+    writeAccess({ enabled: true, allowFrom: ["42"] });
+    writeFileSync(join(dir, ".env"), "TELEGRAM_BOT_TOKEN=111:wiring-test\n");
+    const recover = spyOn(bridgeModule, "recoverPendingResumes");
+    const h = harness([]);
+    const ctx = {
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "session-1", getSessionFile: () => "/tmp/session-1.jsonl" },
+    };
+    globalThis.fetch = (async (input, init) => {
+      const method = String(input).split("/").pop();
+      if (method === "getUpdates") {
+        const pending = Promise.withResolvers<Response>();
+        init?.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+        return pending.promise;
+      }
+      return Response.json({ ok: true, result: method === "getMe" ? { username: "test_bot" } : true });
+    }) as typeof fetch;
+    try {
+      await h.handlers.get("session_start")![0]({}, ctx);
+      const oldEpoch = recover.mock.calls[0][1];
+      expect(oldEpoch()).toBe(true);
+      await h.commands.get("telegram")!.handler("on", ctx);
+      expect(recover.mock.calls).toHaveLength(1);
+      await h.commands.get("telegram")!.handler("off", ctx);
+      expect(oldEpoch()).toBe(false);
+      await h.commands.get("telegram")!.handler("on", ctx);
+      expect(recover.mock.calls[1][1]()).toBe(true);
+      expect(oldEpoch()).toBe(false);
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, ctx);
+      recover.mockRestore();
+    }
+  });
+
+  test.each(["missing", "throw"])("Classic keeps a separately resolved agent name and profile when space is %s", async (failure) => {
+    const prior = process.env.OMP_PROFILE;
+    process.env.OMP_PROFILE = "work";
+    const backend = herdrModule.herdr({});
+    const factory = spyOn(herdrModule, "herdr").mockReturnValue({
+      ...backend,
+      kind: "classic",
+      current: async () => {
+        if (failure === "throw") throw new Error("workspace unavailable");
+        return undefined;
+      },
+      fallbackAgentName: async (file) => file === "/tmp/session-1.jsonl" ? "Agent A" : undefined,
+    });
+    const h = harness([]);
+    try {
+      await startBridge(h);
+      expect(calls[0]).toMatchObject({ method: "createForumTopic", name: "Agent A" });
+      expect(loadRegistry().threads["99"]).toMatchObject({ profile: "work", name: "Agent A" });
+      expect(loadDmOwner()?.profile).toBe("work");
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, {});
+      factory.mockRestore();
+      if (prior === undefined) delete process.env.OMP_PROFILE;
+      else process.env.OMP_PROFILE = prior;
+    }
+  });
+
+  test("off parks the topic, DM and status and cannot reconnect on navigation", async () => {
+    const h = harness([]);
+    await startBridge(h);
+    const existing = loadRegistry().threads["99"];
+    await h.commands.get("telegram")!.handler("off", { ui: { notify() {} } });
+    calls.length = 0;
+    const other = { sessionManager: { getSessionId: () => "B", getSessionFile: () => "/tmp/B.jsonl" } };
+    await h.handlers.get("session_switch")![0]({}, other);
+    await h.handlers.get("before_agent_start")![0]({ prompt: "new turn", systemPrompt: [] }, other);
+    expect(loadRegistry().threads).toEqual({ "99": { ...existing, pid: 0 } });
+    expect(loadDmOwner()?.pid).not.toBe(process.pid);
+    expect(listSessionStatuses()).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  test("shutdown detaches every route before waiting for Telegram to tidy a topic", async () => {
+    writeAccess({ ...loadAccess(), topicsTidy: true });
+    const h = harness([]);
+    await startBridge(h);
+    const deleting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    globalThis.fetch = (async () => {
+      deleting.resolve();
+      await release.promise;
+      return Response.json({ ok: true, result: true });
+    }) as typeof fetch;
+
+    const shutdown = h.handlers.get("session_shutdown")![0]({}, {});
+    try {
+      await deleting.promise;
+
+      expect(loadRegistry().threads["99"]).toMatchObject({ pid: 0, tidyingPid: process.pid });
+      expect(loadDmOwner()?.pid).toBe(0);
+      expect(listSessionStatuses()).toEqual([]);
+    } finally {
+      release.resolve();
+      await shutdown;
+    }
+    expect(loadRegistry().threads).toEqual({});
+  });
+
+  test("a host change while Telegram tidies a DM preserves the new owner's claim and spool", async () => {
+    writeAccess({ ...loadAccess(), topicsTidy: true });
+    const h = harness([]);
+    await startBridge(h);
+    const foreign = { pid: process.pid, sessionId: "new", name: "new owner", cwd: "/other", claimedAt: 123 };
+    globalThis.fetch = (async (input) => {
+      if (String(input).endsWith("/deleteForumTopic")) {
+        saveRegistry({ version: 1, chatId: "43", threads: { "99": foreign } });
+        writeInboundReceipt(99, { message_id: 501, date: 1, chat: { id: 43, type: "private" }, message_thread_id: 99 });
+      }
+      return Response.json({ ok: true, result: true });
+    }) as typeof fetch;
+    await h.handlers.get("session_shutdown")![0]({}, {});
+    expect(loadRegistry().threads["99"]).toEqual(foreign);
+    expect(readInboundReceipt(99)?.chatId).toBe(43);
+  });
+
+  test.each(["local", "external"])("a %s host change never addresses the previous number in the new chat", async (source) => {
+    const group = "-1000123456789";
+    writeAccess({ ...loadAccess(), groups: { [group]: { requireMention: false, allowFrom: [] } } });
+    const h = harness([]);
+    const ctx = {
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "session-1", getSessionFile: () => "/tmp/session-1.jsonl" },
+    };
+    try {
+      await startBridge(h);
+      const attached = Promise.withResolvers<string>();
+      onMessage = attached.resolve;
+      if (source === "local") await h.commands.get("telegram")!.handler(`topics ${group}`, ctx);
+      else saveAccess({ ...loadAccess(), topicsChat: group });
+      await attached.promise;
+      await nextTurn();
+      await h.tools.get("telegram_send")!.execute("send", { text: "new host" }, undefined, undefined, ctx);
+      expect(loadRegistry()).toMatchObject({ chatId: group, threads: { "100": { sessionId: "session-1" } } });
+      expect(listSessionStatuses()[0]).toMatchObject({ chatId: group, threadId: 100 });
+      expect(calls.at(-1)).toMatchObject({ method: "sendMessage", chatId: group, threadId: 100, text: "new host" });
+      expect(calls.some(({ chatId, threadId }) => chatId === group && threadId === 99)).toBe(false);
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, ctx);
+    }
+  });
+
+  test.each(["local", "external"])("a %s switch to DM no longer defaults to the still-allowed previous group", async (source) => {
+    const group = "-1000123456789";
+    writeAccess({ ...loadAccess(), topicsChat: group, groups: { [group]: { requireMention: false, allowFrom: [] } } });
+    const h = harness([]);
+    const ctx = {
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "session-1", getSessionFile: () => "/tmp/session-1.jsonl" },
+    };
+    const send = (text: string) => h.tools.get("telegram_send")!.execute("send", { text }, undefined, undefined, ctx);
+    try {
+      await startBridge(h);
+      await h.handlers.get("message_start")![0]({
+        message: { role: "user", content: `<telegram-message from_id="42" chat_id="${group}" chat_type="supergroup" thread_id="99">hello</telegram-message>` },
+      }, ctx);
+      await h.handlers.get("agent_end")![0]({ messages: [] }, ctx);
+      await send("same host");
+      expect(calls.at(-1)).toMatchObject({ chatId: group, threadId: 99 });
+      calls.length = 0;
+      const attached = Promise.withResolvers<void>();
+      onMessage = (text) => { if (text.includes("omp session attached")) attached.resolve(); };
+      if (source === "local") {
+        await h.commands.get("telegram")!.handler("topics on", ctx);
+      } else {
+        saveAccess({ ...loadAccess(), topicsChat: "42" });
+        // The next tool call can precede the access.json watcher.
+        await send("private immediately");
+      }
+      await attached.promise;
+      await nextTurn();
+      await send("private after attachment");
+      expect(calls.some(({ chatId }) => chatId === group)).toBe(false);
+      expect(calls.at(-1)).toMatchObject({ method: "sendMessage", chatId: "42", threadId: 100, text: "private after attachment" });
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, ctx);
+    }
+  });
+
+  test("same-file tree navigation during a new host's welcome post still installs the route watcher", async () => {
+    const group = "-1000123456789";
+    writeAccess({ ...loadAccess(), topicsChat: group, groups: { [group]: { requireMention: false, allowFrom: [] } } });
+    const h = harness([]);
+    const greeting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const renamed = Promise.withResolvers<void>();
+    try {
+      await startBridge(h);
+      const respond = globalThis.fetch;
+      globalThis.fetch = (async (input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (String(input).endsWith("/sendMessage") && body.message_thread_id === 100 && body.text.includes("omp session attached")) {
+          greeting.resolve();
+          await release.promise;
+        }
+        return respond(input, init);
+      }) as typeof fetch;
+      onMessage = (text) => { if (text.startsWith("Session renamed:")) renamed.resolve(); };
+      saveAccess({ ...loadAccess(), topicsChat: "42" });
+      await greeting.promise;
+      await h.handlers.get("session_tree")![0]({}, {});
+      writeRouted(100, {
+        message_id: 501, date: 1, chat: { id: 42, type: "private" }, from: { id: 42 },
+        is_topic_message: true, message_thread_id: 100, text: "/rename Still connected",
+      });
+      release.resolve();
+      await renamed.promise;
+      expect(h.sessionName()).toBe("Still connected");
+      expect(calls.filter(({ method }) => method === "createForumTopic")).toHaveLength(2);
+    } finally {
+      release.resolve();
+      await h.handlers.get("session_shutdown")![0]({}, {});
+    }
+  });
+
+  test.each(["switch", "transfer", "revoke"])("a DM pending at %s revalidates the live owner and authorization", async (action) => {
+    writeAccess({ enabled: true, allowFrom: ["42"] });
+    const h = harness([]);
+    await startBridge(h);
+    const admitted = Promise.withResolvers<InboundDelivery>();
+    const deliver = InboundDelivery.prototype.deliver;
+    const intercepted = spyOn(InboundDelivery.prototype, "deliver").mockImplementation(function (this: InboundDelivery, message) {
+      const pending = deliver.call(this, message);
+      admitted.resolve(this);
+      return pending;
+    });
+    try {
+      writeRouted(DM_ROUTE_KEY, {
+        message_id: 501, date: 1, chat: { id: 42, type: "private" }, from: { id: 42 }, text: "intended for A",
+      });
+      const incoming = await admitted.promise;
+      if (action === "switch") {
+        await h.handlers.get("session_switch")![0]({}, {
+          sessionManager: { getSessionId: () => "B", getSessionFile: () => "/tmp/B.jsonl" },
+        });
+      } else if (action === "transfer") {
+        claimDmOwner({ ...loadDmOwner()!, pid: 123456, sessionId: "foreign", sessionFile: "/tmp/foreign.jsonl" }, { force: true });
+      } else {
+        writeAccess({ enabled: true, allowFrom: [] });
+      }
+      await expect(incoming.flush()).rejects.toThrow("authorization changed");
+      expect(h.submitted).toEqual([]);
+      expect(calls.some(({ method }) => method === "sendChatAction")).toBe(false);
+      await nextTurn();
+    } finally {
+      intercepted.mockRestore();
+      await h.handlers.get("session_shutdown")![0]({}, {});
+    }
+  });
+
+  test("a session without a thread or DM ownership publishes no route", async () => {
+    writeAccess({ enabled: true, allowFrom: ["42"] });
+    claimDmOwner({ pid: 123456, cwd: "/tmp", name: "foreign", claimedAt: 1, sessionId: "other" });
+    const h = harness([]);
+    try {
+      await startBridge(h);
+      const status = listSessionStatuses()[0];
+      expect(status.sessionId).toBe("session-1");
+      expect(status.chatId).toBeUndefined();
+      expect(status.threadId).toBeUndefined();
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, {});
+    }
+  });
+
+  test.each(["group", "dm"])("owner card %s executes against the routed session but only replies in private", async (route) => {
+    const group = "-1000123456789";
+    const chatId = route === "group" ? group : "42";
+    const threadId = route === "group" ? 99 : undefined;
+    writeAccess({
+      enabled: true, allowFrom: ["42"], topicsChat: route === "group" ? group : undefined,
+      groups: { [group]: { requireMention: true, allowFrom: [] } },
+    });
+    const h = harness([]);
+    let busy = false;
+    let stopped = false;
+    const prompts: PromptTarget[] = [];
+    const picker = spyOn(TelegramPromptController.prototype, "ask").mockImplementation(async (target, questions) => {
+      prompts.push(target);
+      const question = questions[0];
+      return { status: "answered", answers: [{ id: question.id, question: question.question, selectedOptions: [question.options[0].label] }] };
+    });
+    const model = { provider: "test", id: "operator-only" };
+    try {
+      await startBridge(h, {
+        isIdle: () => !busy,
+        abort: () => { stopped = true; },
+        compact: async () => { throw new Error("private compact detail"); },
+        models: { current: () => model, list: () => [model], resolve: () => model },
+      });
+      const status = listSessionStatuses()[0];
+      expect(status.chatId).toBe(chatId);
+      expect(status.threadId).toBe(threadId);
+      calls.length = 0;
+      const send = async (command: string, id: number) => {
+        const response = Promise.withResolvers<string>();
+        onMessage = response.resolve;
+        writeRouted(threadId ?? DM_ROUTE_KEY, {
+          message_id: id, date: 1, from: { id: 42 },
+          chat: { id: Number(chatId), type: route === "group" ? "supergroup" : "private" },
+          ...(threadId == null ? {} : { is_topic_message: true, message_thread_id: threadId }),
+          text: `/${command}`,
+          bridge_callback_id: sessionCardCallbackId({
+            pid: process.pid, sessionId: status.sessionId, chatId, threadId, originPrivate: true, queryId: String(id),
+          }),
+        });
+        return await response.promise;
+      };
+      expect(await send("model", 1)).toContain("Model set to test/operator-only");
+      expect(await send("thinking", 2)).toContain("Thinking level set to");
+      expect(await send("compact", 3)).toContain("private compact detail");
+      busy = true;
+      expect(await send("stop", 4)).toBe("Stopped.");
+      expect(stopped).toBe(true);
+      expect(prompts).toEqual([
+        { responderId: "42", chatId: "42", chatType: "private" },
+        { responderId: "42", chatId: "42", chatType: "private" },
+      ]);
+      expect(calls.every((call) => call.chatId === "42" && call.threadId == null)).toBe(true);
+      expect(h.submitted).toEqual([]);
+    } finally {
+      picker.mockRestore();
+      await h.handlers.get("session_shutdown")![0]({}, {});
+    }
+  });
+
+  test("Core follows idle renames, avoids live collisions and preserves confirmed placement through failure and restart", async () => {
+    const initial = {
+      workspaceId: "w1", label: "Alpha", terminalIds: ["t1", "t2"],
+      core: { terminalId: "t1", tabId: "a1", folder: "/project", createdMs: 1 },
+    };
+    const renamed = { ...initial, label: "Beta", core: { ...initial.core, tabId: "a2" } };
+    let placement: herdrModule.CurrentSpace | undefined = initial;
+    const backend = herdrModule.herdr({});
+    const factory = spyOn(herdrModule, "herdr").mockReturnValue({
+      ...backend, kind: "core", current: async () => placement, doctor: async () => ["Core diagnostic"],
+    });
+    const intervals = spyOn(globalThis, "setInterval");
+    const tick = async () => {
+      for (const [callback, delay] of intervals.mock.calls) if (delay === 30_000) callback();
+      await nextTurn();
+    };
+    saveRegistry({ version: 1, chatId: "42", threads: {
+      "7": { pid: process.pid, cwd: "/foreign", name: "Alpha", claimedAt: 1 },
+      "8": { pid: process.pid, cwd: "/other", name: "Beta", claimedAt: 2 },
+    } });
+    let h = harness([]);
+    try {
+      await startBridge(h);
+      expect(calls[0]).toMatchObject({ method: "createForumTopic", name: `Alpha-${process.pid}` });
+      expect(loadRegistry().threads["99"]).toMatchObject({
+        workspaceId: "w1", workspaceLabel: "Alpha", workspaceTerminalIds: ["t1", "t2"], core: initial.core,
+      });
+      placement = renamed;
+      await tick();
+      const confirmed = loadRegistry().threads["99"];
+      expect(confirmed).toMatchObject({ workspaceLabel: "Beta", core: renamed.core, name: `Beta-${process.pid}` });
+      expect(loadDmOwner()?.core).toEqual(renamed.core);
+      expect(listSessionStatuses()[0]?.core).toEqual(renamed.core);
+      await tick();
+      placement = undefined;
+      await tick();
+      expect(loadRegistry().threads["99"]).toEqual(confirmed);
+      const partial = {
+        workspaceId: "w1", label: "fallback", terminalIds: ["t1"], partial: true as const,
+        core: { terminalId: "t1", createdMs: 1 },
+      };
+      placement = partial;
+      await tick();
+      expect(loadRegistry().threads["99"]).toEqual(confirmed);
+      for (const incomplete of [undefined, partial]) {
+        placement = incomplete;
+        await h.handlers.get("session_shutdown")![0]({}, {});
+        h = harness([]);
+        await startBridge(h);
+        expect(loadRegistry().threads["99"]).toEqual(confirmed);
+      }
+      expect(calls.filter(({ method }) => method === "editForumTopic").map((call) => call.name)).toEqual([`Beta-${process.pid}`]);
+      writeFileSync(join(dir, "daemon.json"), JSON.stringify({
+        pid: process.pid, version: packageVersion, startedAt: Date.now(), backend: "classic",
+      }));
+      const notices: string[] = [];
+      await h.commands.get("telegram")!.handler("doctor", { ui: { notify: (message: string) => notices.push(message) } });
+      expect(notices.join(" ")).toContain("Core diagnostic");
+      expect(notices.join(" ")).toContain("Herdr backend: classic (this session: core)");
+      writeFileSync(join(dir, "daemon.json"), JSON.stringify({
+        pid: process.pid, version: packageVersion, startedAt: Date.now(), backend: "core", coreVerified: false,
+      }));
+      await h.commands.get("telegram")!.handler("doctor", { ui: { notify: (message: string) => notices.push(message) } });
+      expect(notices.at(-1)).toContain("terminal control unavailable");
+      expect(notices.at(-1)).toContain("live Herdr App terminal with /telegram daemon restart");
+    } finally {
+      intervals.mockRestore();
+      await h.handlers.get("session_shutdown")![0]({}, {});
+      factory.mockRestore();
+    }
+  });
+
+  test("turning topics off keeps idle Core placement updates for the DM owner", async () => {
+    const intervals = spyOn(globalThis, "setInterval");
+    let tabId = "a";
+    const factory = spyOn(herdrModule, "herdr").mockReturnValue({
+      ...herdrModule.herdr({}), kind: "core",
+      current: async () => ({
+        workspaceId: "w1", label: "Alpha", terminalIds: ["t1"],
+        core: { terminalId: "t1", createdMs: 1, serverId: "server", profile: "default", tabId },
+      }),
+    });
+    const ctx = {
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "session-1", getSessionFile: () => "/tmp/session-1.jsonl" },
+    };
+    const h = harness([]);
+    try {
+      await startBridge(h);
+      const before = intervals.mock.calls.length;
+      await h.commands.get("telegram")!.handler("topics off", ctx);
+      tabId = "b";
+      for (const [callback, delay] of intervals.mock.calls.slice(before)) if (delay === 30_000) callback();
+      await nextTurn();
+
+      expect(loadRegistry().threads["99"].pid).toBe(0);
+      expect(loadDmOwner()?.core?.tabId).toBe("b");
+      expect(listSessionStatuses()[0]).toMatchObject({ core: { tabId: "b" }, chatId: "42" });
+    } finally {
+      intervals.mockRestore();
+      await h.handlers.get("session_shutdown")![0]({}, ctx);
+      factory.mockRestore();
+    }
+  });
+
+  test("a topic-less Core session publishes its terminal for discovery", async () => {
+    writeAccess({ enabled: true, allowFrom: ["42"] });
+    const core = { terminalId: "t1", createdMs: 123 };
+    const backend = herdrModule.herdr({});
+    const factory = spyOn(herdrModule, "herdr").mockReturnValue({
+      ...backend, kind: "core", current: async () => ({ workspaceId: "w1", label: "Alpha", terminalIds: ["t1"], core }),
+    });
+    const h = harness([]);
+    try {
+      await startBridge(h);
+      expect(listSessionStatuses()[0]?.core).toEqual(core);
+      expect(loadDmOwner()?.core).toEqual(core);
+      expect(calls).toEqual([]);
+    } finally {
+      await h.handlers.get("session_shutdown")![0]({}, {});
+      factory.mockRestore();
+    }
+  });
+});
 
 describe("topic-name settings wiring", () => {
   test.each(["session", "space"] as const)("%s mode controls creation and edits; enabling session works without restart", async (mode) => {

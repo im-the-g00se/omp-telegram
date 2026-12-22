@@ -171,6 +171,29 @@ describe("daemon spawn preconditions (#68)", () => {
     expect(s.calls[0]?.env?.OMP_TELEGRAM_DAEMON_CHILD).toBe("1");
   });
 
+  test("the child keeps the endpoint, not the launching session's address or resume guard", () => {
+    enable();
+    const s = spy();
+    const markers = { HC_TERMINAL_ID: "t7", HC_TERMINAL_SOCKET: "/test/core.sock", OMP_TELEGRAM_RESUME: "expected" };
+    const previous = Object.entries(markers).map(([key]) => [key, process.env[key]] as const);
+    try {
+      Object.assign(process.env, markers);
+
+      ensureDaemon(() => {}, { spawn: s.spawn, runtime: () => "/bin/bun", lockOwner: () => undefined });
+
+      expect(s.calls[0].env?.HC_TERMINAL_SOCKET).toBe(markers.HC_TERMINAL_SOCKET);
+      expect(s.calls[0].env?.HC_TERMINAL_ID).toBeUndefined();
+      expect(s.calls[0].env?.OMP_TELEGRAM_CORE_ID).toBeUndefined();
+      expect(s.calls[0].env?.OMP_TELEGRAM_RESUME).toBeUndefined();
+      expect(process.env.HC_TERMINAL_ID).toBe("t7");
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   test("a stale-version daemon is still stopped before the lock is consulted", () => {
     // Ordering matters: if the lock were checked first, a stale-version daemon
     // holding its own lock would be immortal.

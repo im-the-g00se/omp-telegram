@@ -1,17 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultAccess, loadAccess, saveAccess, statePath } from "./access";
 import { type Logger, type TgMessage, TgError } from "./api";
-import { type BridgeHost, BOT_COMMANDS, PUBLIC_BOT_COMMANDS, cleanupPreviewLine, handleUpdate, parseCleanupArgs, selectCleanupTargets, syncBotCommands } from "./bridge";
+import { type BridgeHost, BOT_COMMANDS, PUBLIC_BOT_COMMANDS, cleanupPreviewLine, handleUpdate, parseCleanupArgs, recoverPendingResumes, selectCleanupTargets, syncBotCommands } from "./bridge";
 import { type TelegramCall, SpawnController } from "./control";
+import { herdr } from "./herdr";
 import { TelegramPromptController } from "./prompts";
+import { REATTACH_MS, reserveResume, resumeKey } from "./resume-lock";
 import { sessionCardCallbackId } from "./session-status";
-import { DM_ROUTE_KEY, type ThreadEntry, claimDmOwner, classifyStale, loadRegistry, saveRegistry, watchRoute } from "./topics";
+import { DM_ROUTE_KEY, ROUTED_TTL_MS, type ThreadEntry, claimDmOwner, claimThread, classifyStale, loadRegistry, saveRegistry, watchRoute, writeRouted } from "./topics";
 import { handleSessionRename } from "./session-rename";
 
-const previousStateDir = process.env.OMP_TELEGRAM_STATE_DIR;
+const inherited = new Map<string, string>();
 let dir: string;
 let calls: Array<{ method: string; payload: Record<string, unknown> }>;
 
@@ -23,6 +25,11 @@ const log: Logger = {
 };
 
 beforeEach(() => {
+  for (const key of Object.keys(process.env)) {
+    if (!/^(HC_|HERDR_|OMP_TELEGRAM)/.test(key)) continue;
+    inherited.set(key, process.env[key]!);
+    delete process.env[key];
+  }
   dir = mkdtempSync(join(tmpdir(), "omp-tg-bridge-"));
   process.env.OMP_TELEGRAM_STATE_DIR = dir;
   calls = [];
@@ -30,8 +37,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (previousStateDir === undefined) delete process.env.OMP_TELEGRAM_STATE_DIR;
-  else process.env.OMP_TELEGRAM_STATE_DIR = previousStateDir;
+  delete process.env.OMP_TELEGRAM_STATE_DIR;
+  for (const [key, value] of inherited) process.env[key] = value;
+  inherited.clear();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -42,6 +50,7 @@ function makeHost(overrides: Partial<BridgeHost> = {}): BridgeHost {
   };
   return {
     isDaemon: true,
+    backend: herdr(),
     selfPid: process.pid + 1000,
     token: () => "token",
     botUsername: () => "omp_bot",
@@ -197,6 +206,563 @@ describe("/rename", () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe("exact stale-topic resume", () => {
+  const saved: ThreadEntry = {
+    pid: 0,
+    cwd: "/project",
+    claimedAt: 123,
+    name: "work",
+    sessionId: "before",
+    sessionFile: "/project/saved.jsonl",
+    workspaceId: "workspace-1",
+    core: { terminalId: "terminal-1", createdMs: 456 },
+  };
+
+  beforeEach(() => {
+    claimThread("42", 8, saved);
+  });
+
+  test.each(["topic", "dm"] as const)("one-off enablement delivers a live %s without allowing stale launch", async (route) => {
+    saveAccess({ ...loadAccess(), enabled: false });
+    const live = { ...saved, pid: process.pid, sessionFile: "/live.jsonl" };
+    if (route === "topic") claimThread("42", 7, live);
+    else claimDmOwner(live);
+    const received: string[] = [];
+    let launches = 0;
+    const host = makeHost({
+      isDaemon: false,
+      selfPid: process.pid,
+      sessionIdentity: () => live,
+      resumeTopic: async () => { launches++; },
+      deliverLocal: async (msg) => { received.push(msg.text!); },
+    });
+    await handleUpdate(host, { update_id: 1, message: message("live", route === "topic" ? 7 : undefined) });
+    await handleUpdate(host, { update_id: 2, message: message("stale", 8) });
+    const delivered = Promise.withResolvers<void>();
+    const stop = watchRoute(route === "topic" ? 7 : DM_ROUTE_KEY,
+      (msg) => handleUpdate(host, { update_id: 1, message: msg }, { routed: true }),
+      log, undefined, (_msg, state) => { if (state === "accepted") delivered.resolve(); });
+    try {
+      expect(received).toEqual(["live"]);
+      expect(launches).toBe(0);
+      expect(existsSync(statePath("route", "8"))).toBe(false);
+      await delivered.promise;
+    } finally {
+      stop();
+    }
+  });
+
+  function orphan(turn: TgMessage, launchingAt?: number, target = saved): void {
+    const key = resumeKey(saved);
+    const lease = reserveResume(key, { chatId: "42", threadId: 8 }, {
+      publish: (intent) => writeRouted(8, turn, target, intent),
+    });
+    if (lease.kind !== "reserved") throw new Error("expected an unoccupied resume reservation");
+    const record = JSON.parse(readFileSync(key, "utf8"));
+    writeFileSync(key, JSON.stringify({ ...record, pid: 2_000_000_000, launchingAt }));
+  }
+
+  test("a poller exiting immediately after publication leaves intent for its own envelope, not earlier backlog", async () => {
+    writeRouted(8, { ...message("earlier backlog", 8), message_id: 7 });
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { reserveResume, resumeKey } from ${JSON.stringify(join(import.meta.dirname, "resume-lock.ts"))};
+      import { writeRouted } from ${JSON.stringify(join(import.meta.dirname, "topics.ts"))};
+      const saved = ${JSON.stringify(saved)};
+      const attempt = reserveResume(resumeKey(saved), { chatId: '42', threadId: 8 }, {
+        publish: intent => writeRouted(8, ${JSON.stringify(message("only this turn", 8))}, saved, intent),
+      });
+      process.exit(attempt.kind === 'reserved' ? 9 : 1);
+    `], { env: { OMP_TELEGRAM_STATE_DIR: dir } });
+    expect(await child.exited).toBe(9);
+    expect(readFileSync(resumeKey(saved), "utf8")).not.toContain("only this turn");
+    const started: string[] = [];
+    const next = makeHost({ resumeTopic: async (msg) => { started.push(msg.text!); } });
+    recoverPendingResumes(next, () => true);
+    await Promise.resolve();
+    await handleUpdate(next, { update_id: 10, message: message("only this turn", 8) });
+    expect(started).toEqual(["only this turn"]);
+  });
+
+  test("an empty interrupted intent cannot authorize an unrelated queue but allows a redelivered update", async () => {
+    const original = message("interrupted", 8);
+    orphan(original);
+    const spool = statePath("route", "8");
+    rmSync(join(spool, readdirSync(spool)[0]));
+    writeRouted(8, { ...message("other turn", 8), message_id: 9 });
+    const started: string[] = [];
+    const next = makeHost({ resumeTopic: async (msg) => { started.push(msg.text!); } });
+    recoverPendingResumes(next, () => true);
+    expect(started).toEqual([]);
+    await handleUpdate(next, { update_id: 1, message: original });
+    expect(started).toEqual(["interrupted"]);
+  });
+
+  test("a handoff during the delivery report leaves publication to the new epoch", async () => {
+    let polling = true;
+    const started: string[] = [];
+    const first = makeHost({
+      reportDelivery: async (_msg, state) => { if (state === "queued") polling = false; },
+      resumeTopic: async () => { started.push("old"); },
+    });
+    recoverPendingResumes(first, () => polling);
+    const update = { update_id: 1, message: message("continue", 8) };
+    await handleUpdate(first, update);
+    expect(existsSync(statePath("route", "8"))).toBe(false);
+    expect(existsSync(resumeKey(saved))).toBe(false);
+    const next = makeHost({ resumeTopic: async () => { started.push("new"); } });
+    recoverPendingResumes(next, () => true);
+    await handleUpdate(next, update);
+    expect(started).toEqual(["new"]);
+  });
+
+  test("a fresh poller resumes a crashed launch once, without another Telegram update", async () => {
+    orphan(message("recover me", 8), Date.now() - REATTACH_MS - 1);
+    const starts: string[] = [];
+    const host = makeHost({ resumeTopic: async (msg) => { starts.push(msg.text!); } });
+    recoverPendingResumes(host, () => true);
+    recoverPendingResumes(host, () => true);
+    await Promise.resolve();
+    recoverPendingResumes(host, () => true);
+    expect(starts).toEqual(["recover me"]);
+    claimThread("42", 8, { ...saved, pid: process.pid, sessionId: "after" });
+    const delivered: string[] = [];
+    watchRoute(8, (msg) => { delivered.push(msg.text!); })();
+    expect(delivered).toEqual(["recover me"]);
+  });
+
+  test("a fresh turn can retry while the previous refusal is still being reported, but replay cannot", async () => {
+    const reporting = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let starts = 0;
+    const host = makeHost({
+      resumeTopic: async () => {
+        if (++starts === 1) throw new Error("refused");
+      },
+      callTelegram: async <T>() => {
+        reporting.resolve();
+        await finish.promise;
+        return undefined as T;
+      },
+    });
+    await handleUpdate(host, { update_id: 1, message: message("do not replay", 8) });
+    await reporting.promise;
+    try {
+      expect(existsSync(resumeKey(saved))).toBe(false);
+      recoverPendingResumes(host, () => true);
+      await handleUpdate(host, { update_id: 1, message: message("do not replay", 8) });
+      expect(starts).toBe(1);
+      await handleUpdate(host, { update_id: 2, message: { ...message("fixed, retry", 8), message_id: 9 } });
+      expect(starts).toBe(2);
+    } finally {
+      finish.resolve();
+    }
+  });
+
+  test("losing the poll lock during the startup grace period leaves recovery to the next poller", async () => {
+    const now = Date.now();
+    setSystemTime(new Date(now));
+    try {
+      orphan(message("interrupted", 8), now - REATTACH_MS + 5);
+      const checked = Promise.withResolvers<void>();
+      let polling = true;
+      let starts = 0;
+      const host = makeHost({ resumeTopic: async () => { starts++; } });
+      recoverPendingResumes(host, () => {
+        if (!polling) checked.resolve();
+        return polling;
+      });
+      polling = false;
+      setSystemTime(new Date(now + 100));
+      await checked.promise;
+      expect(starts).toBe(0);
+      recoverPendingResumes(host, () => true);
+      await Promise.resolve();
+      expect(starts).toBe(1);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test.each([
+    "bare", "active", "disabled", "unpaired", "group", "live", "foreign", "different file", "wrong thread",
+    "wrong chat", "control", "command", "expired", "failed", "inflight", "uncertain", "claimed", "retried", "accepted",
+  ])("restart ignores an ineligible %s queue", (reason) => {
+    const turn = message(reason === "command" ? "/model" : "private", 8);
+    if (reason === "foreign") turn.from = { id: 43 };
+    if (reason === "wrong thread") turn.message_thread_id = 9;
+    if (reason === "wrong chat") turn.chat.id = 43;
+    if (reason === "group") turn.chat = { id: -100, type: "supergroup" };
+    const target = reason === "different file" ? { ...saved, sessionFile: "/project/other.jsonl" } : saved;
+    if (reason === "bare") writeRouted(8, turn, target);
+    else if (reason === "active") {
+      reserveResume(resumeKey(saved), { chatId: "42", threadId: 8 }, {
+        publish: (intent) => writeRouted(8, turn, target, intent),
+      });
+    } else orphan(turn, undefined, target);
+    if (reason === "disabled") saveAccess({ ...loadAccess(), enabled: false });
+    if (reason === "unpaired") saveAccess({ ...loadAccess(), allowFrom: [] });
+    if (reason === "control") saveAccess({ ...loadAccess(), controlThreadId: 8 });
+    if (reason === "live") claimThread("42", 8, { ...saved, pid: process.pid });
+    const spool = statePath("route", "8");
+    const file = join(spool, readdirSync(spool)[0]);
+    const payload = JSON.parse(readFileSync(file, "utf8"));
+    if (reason === "expired") payload.createdAt = Date.now() - ROUTED_TTL_MS - 10;
+    if (reason === "retried") payload.attempts = 1;
+    if (["failed", "inflight", "uncertain", "claimed"].includes(reason)) payload.state = reason;
+    if (reason === "accepted") {
+      writeFileSync(statePath("route", "8.accepted.json"), JSON.stringify({
+        version: 1, entries: [{ identity: payload.identity, acceptedAt: Date.now() }],
+      }));
+    }
+    writeFileSync(file, JSON.stringify(payload));
+    let starts = 0;
+    recoverPendingResumes(makeHost({ resumeTopic: async () => { starts++; } }), () => true);
+    expect(starts).toBe(0);
+    if (["different file", "wrong chat", "wrong thread", "foreign", "group", "control"].includes(reason)) {
+      claimThread("42", 8, { ...saved, pid: process.pid });
+      const leaked: number[] = [];
+      watchRoute(8, (msg) => { leaked.push(msg.message_id); })();
+      expect(leaked).toEqual([]);
+    }
+  });
+
+  test.each(["same file", "id only"])("two stale claims with %s cannot launch an ambiguous conversation", async (kind) => {
+    const duplicate = kind === "same file" ? { ...saved, sessionId: "other" } : {
+      ...saved, core: undefined, sessionFile: undefined, workspaceLabel: "classic", workspaceTerminalIds: ["one"],
+    };
+    claimThread("42", 9, duplicate);
+    let starts = 0;
+    const host = makeHost({ resumeTopic: async () => { starts++; } });
+    await Promise.all([8, 9].map((id) => handleUpdate(host, { update_id: id, message: message("continue", id) })));
+    expect(starts).toBe(0);
+    expect(calls.some(({ payload }) => String(payload.text).includes("multiple topics"))).toBe(true);
+  });
+
+  test("a replay of a previously accepted id cannot start a stale session, even with other queued turns", async () => {
+    const accepted = message("already submitted", 8);
+    claimThread("42", 8, { ...saved, pid: process.pid });
+    writeRouted(8, accepted);
+    const delivered: string[] = [];
+    watchRoute(8, (msg) => { delivered.push(msg.text!); })();
+    expect(delivered).toEqual(["already submitted"]);
+    claimThread("42", 8, saved);
+    writeRouted(8, { ...message("other turn", 8), message_id: 22 });
+    let starts = 0;
+    await handleUpdate(makeHost({ resumeTopic: async () => { starts++; } }), { update_id: 2, message: accepted });
+    expect(starts).toBe(0);
+    expect(existsSync(resumeKey(saved))).toBe(false);
+  });
+
+  test("service updates and locations cannot launch omp; a captionless photo can", async () => {
+    const starts: number[] = [];
+    const host = makeHost({ resumeTopic: async (msg) => { starts.push(msg.message_id); } });
+    const empty = { ...message("", 8), text: undefined };
+    const unsupported = [
+      { ...empty, forum_topic_edited: { name: "renamed" } },
+      { ...empty, message_id: 9, location: { latitude: 0, longitude: 0 } },
+      { ...empty, message_id: 10, text: "  " },
+    ];
+    for (const msg of unsupported) await handleUpdate(host, { update_id: msg.message_id, message: msg });
+    expect(existsSync(statePath("route", "8"))).toBe(false);
+    await handleUpdate(host, { update_id: 11, message: {
+      ...empty, message_id: 11, photo: [{ file_id: "photo", file_unique_id: "photo", width: 10, height: 10 }],
+    } });
+    expect(starts).toEqual([11]);
+  });
+
+  test("a routed omp slash prompt cannot be overtaken by ordinary text during asynchronous command checks", async () => {
+    const live = { ...saved, pid: process.pid };
+    claimThread("42", 8, live);
+    writeRouted(8, message("/review", 8));
+    writeRouted(8, { ...message("the diff", 8), message_id: 9 });
+    const submitted: string[] = [];
+    const host = makeHost({
+      isDaemon: false,
+      selfPid: process.pid,
+      sessionIdentity: () => live,
+      handleSessionCommand: async () => false,
+      deliverLocal: async (turn) => { submitted.push(turn.text!); },
+    });
+    let count = 0;
+    const settled = Promise.withResolvers<void>();
+    const stop = watchRoute(8, (turn) => handleUpdate(host, { update_id: turn.message_id, message: turn }, { routed: true }),
+      log, undefined, (_msg, state) => { if (state === "accepted" && ++count === 2) settled.resolve(); });
+    try {
+      await settled.promise;
+      expect(submitted).toEqual(["/review", "the diff"]);
+    } finally {
+      stop();
+    }
+  });
+
+  test.each(["access", "claim", "duplicate", "queue", "second guard"])(
+    "the backend guard rejects changed %s after asynchronous preflight",
+    async (change) => {
+      const completed = Promise.withResolvers<void>();
+      let starts = 0;
+      let firstGuard = false;
+      const backend = spyOn(herdr(), "resume").mockImplementation(async (_entry, beforeLaunch) => {
+        try {
+          await Promise.resolve();
+          if (change === "second guard") {
+            beforeLaunch!();
+            firstGuard = true;
+          }
+          if (change === "access" || change === "second guard") saveAccess({ ...loadAccess(), allowFrom: [] });
+          if (change === "claim") claimThread("42", 8, { ...saved, workspaceId: "moved" });
+          if (change === "duplicate") claimThread("42", 9, saved);
+          if (change === "queue") {
+            const spool = statePath("route", "8");
+            rmSync(join(spool, readdirSync(spool)[0]));
+            writeRouted(8, { ...message("unrelated", 8), message_id: 10 });
+          }
+          beforeLaunch!();
+          starts++;
+          throw new Error("unexpected launch");
+        } finally {
+          completed.resolve();
+        }
+      });
+      try {
+        await handleUpdate(makeHost(), { update_id: 1, message: message("original", 8) });
+        await completed.promise;
+        await Promise.resolve();
+        expect(firstGuard).toBe(change === "second guard");
+        expect(starts).toBe(0);
+      } finally {
+        backend.mockRestore();
+      }
+    },
+  );
+
+  test.each(["before", "after"])("a session poller can recover %s a stopped live poller's preflight settles", async (when) => {
+    let polling = true;
+    const old = makeHost();
+    recoverPendingResumes(old, () => polling);
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    const starts: string[] = [];
+    const backend = spyOn(herdr(), "resume").mockImplementation(async (_entry, beforeLaunch) => {
+      entered.resolve();
+      await finish.promise;
+      try {
+        beforeLaunch!();
+        starts.push("old");
+        throw new Error("stale epoch launched");
+      } finally {
+        done.resolve();
+      }
+    });
+    const next = makeHost({ isDaemon: false, resumeTopic: async () => { starts.push("new"); } });
+    try {
+      await handleUpdate(old, { update_id: 1, message: message("continue", 8) });
+      await entered.promise;
+      expect(JSON.parse(readFileSync(resumeKey(saved), "utf8")).launchingAt).toBeUndefined();
+      recoverPendingResumes(next, () => true);
+      expect(starts).toEqual([]);
+      polling = false;
+      if (when === "before") recoverPendingResumes(next, () => true);
+      finish.resolve();
+      await done.promise;
+      await Promise.resolve();
+      if (when === "after") recoverPendingResumes(next, () => true);
+      await Promise.resolve();
+      expect(starts).toEqual(["new"]);
+    } finally {
+      finish.resolve();
+      backend.mockRestore();
+    }
+  });
+
+  test("out-of-order reports still publish an album in order, once, to the exact reattached file", async () => {
+    const secondQueued = Promise.withResolvers<void>();
+    const resumed: number[] = [];
+    const poller = makeHost({
+      reportDelivery: async (msg, state) => {
+        if (state !== "queued") return;
+        if (msg.message_id === 10) await secondQueued.promise;
+        else secondQueued.resolve();
+      },
+      resumeTopic: async (msg) => { resumed.push(msg.message_id); },
+    });
+    await Promise.all([10, 11].map((id) => handleUpdate(poller, {
+      update_id: id,
+      message: { ...message(`part ${id}`, 8), message_id: id, media_group_id: "album" },
+    })));
+    expect(resumed).toEqual([10]);
+
+    const started: number[] = [];
+    claimThread("42", 8, { ...saved, pid: process.pid, sessionFile: "/project/replacement.jsonl" });
+    watchRoute(8, (msg) => { started.push(msg.message_id); })();
+    expect(started).toEqual([]);
+
+    const reattached = { ...saved, pid: process.pid, sessionId: "after" };
+    claimThread("42", 8, reattached);
+    const batch = Promise.withResolvers<void>();
+    const settled = Promise.withResolvers<void>();
+    const owner = makeHost({
+      isDaemon: false,
+      selfPid: process.pid,
+      sessionIdentity: () => reattached,
+      deliverLocal: async (msg) => {
+        started.push(msg.message_id);
+        await batch.promise;
+      },
+    });
+    let accepted = 0;
+    const stop = watchRoute(8, (msg) => handleUpdate(owner, { update_id: msg.message_id, message: msg }, { routed: true }),
+      log, undefined, (_msg, state) => {
+        if (state === "accepted" && ++accepted === 2) settled.resolve();
+      });
+    try {
+      expect(started).toEqual([10, 11]);
+      batch.resolve();
+      await settled.promise;
+    } finally {
+      stop();
+    }
+  });
+
+  test("a second poller queues its own turn without launching the same conversation", async () => {
+    const release = Promise.withResolvers<void>();
+    let launches = 0;
+    const host = makeHost({ resumeTopic: async () => { launches++; await release.promise; } });
+    await handleUpdate(host, { update_id: 1, message: message("first", 8) });
+    try {
+      const child = Bun.spawn([process.execPath, "-e", `
+        import { handleUpdate } from ${JSON.stringify(join(import.meta.dirname, "bridge.ts"))};
+        let launches = 0;
+        await handleUpdate({
+          isDaemon: true, selfPid: process.pid, botUsername: () => 'test',
+          warn: () => process.exit(2), promptController: { handleMessage: async () => false },
+          resumeTopic: async () => { launches++; },
+          callTelegram: async () => process.exit(3),
+        }, { update_id: 2, message: ${JSON.stringify({ ...message("second", 8), message_id: 9 })} });
+        if (launches) process.exit(4);
+      `], { env: { OMP_TELEGRAM_STATE_DIR: dir } });
+      expect(await child.exited).toBe(0);
+      expect(launches).toBe(1);
+      claimThread("42", 8, { ...saved, pid: process.pid });
+      const received: string[] = [];
+      watchRoute(8, (msg) => { received.push(msg.text!); })();
+      expect(received).toEqual(["first", "second"]);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  test.each(["disabled", "unpaired", "host", "control", "conversation", "placement", "reattached"] as const)(
+    "revalidates %s changes after asynchronous delivery reports",
+    async (change) => {
+      const launches: number[] = [];
+      const host = makeHost({
+        resumeTopic: async (_msg, id) => { launches.push(id); },
+        reportDelivery: async (_msg, state) => {
+          if (state !== "queued") return;
+          switch (change) {
+            case "disabled": saveAccess({ ...loadAccess(), dmPolicy: "disabled" }); break;
+            case "unpaired": saveAccess({ ...loadAccess(), allowFrom: ["43"] }); break;
+            case "host": saveAccess({ ...loadAccess(), topicsChat: "43" }); break;
+            case "control": saveAccess({ ...loadAccess(), controlThreadId: 8 }); break;
+            case "conversation": claimThread("42", 8, { ...saved, sessionFile: "/other.jsonl" }); break;
+            case "placement": claimThread("42", 8, { ...saved, workspaceId: "another" }); break;
+            case "reattached": claimThread("42", 8, { ...saved, pid: process.pid }); break;
+          }
+        },
+      });
+      await handleUpdate(host, { update_id: 1, message: message("continue", 8) });
+      expect(launches).toEqual([]);
+      if (["disabled", "unpaired", "host", "control"].includes(change)) {
+        expect(existsSync(statePath("route", "8"))).toBe(false);
+      }
+      if (change === "reattached") {
+        const delivered: string[] = [];
+        watchRoute(8, (msg) => { delivered.push(msg.text!); })();
+        expect(delivered).toEqual(["continue"]);
+      }
+    },
+  );
+
+  test("a turn acknowledged as the topic owner exits still starts exact recovery", async () => {
+    const live = { ...saved, pid: process.pid };
+    claimThread("42", 8, live);
+    const launches: ThreadEntry[] = [];
+    const host = makeHost({
+      reportDelivery: async (_msg, state) => {
+        if (state === "queued") claimThread("42", 8, saved);
+      },
+      resumeTopic: async (_msg, _id, target) => { launches.push(target); },
+    });
+
+    await handleUpdate(host, { update_id: 1, message: message("continue", 8) });
+
+    expect(launches).toEqual([saved]);
+    claimThread("42", 8, live);
+    const received: string[] = [];
+    watchRoute(8, (msg) => { received.push(msg.text!); })();
+    expect(received).toEqual(["continue"]);
+  });
+
+  test("a closing topic is neither routable nor eligible for resume until cleanup finishes", async () => {
+    claimThread("42", 8, { ...saved, tidyingPid: process.pid });
+    let launched = false;
+
+    await handleUpdate(makeHost({ resumeTopic: async () => { launched = true; } }), { update_id: 1, message: message("continue", 8) });
+
+    expect(launched).toBe(false);
+    expect(existsSync(statePath("route", "8"))).toBe(false);
+    expect(calls.at(-1)?.payload.text).toContain("No live omp session");
+  });
+
+  test.each(["topic", "dm"] as const)("a live %s claim on the same saved file wins over stale resume", async (route) => {
+    const other = { ...saved, sessionId: "changed", pid: process.pid };
+    if (route === "topic") claimThread("42", 9, other);
+    else claimDmOwner(other);
+    let launches = 0;
+    await handleUpdate(makeHost({ resumeTopic: async () => { launches++; } }), { update_id: 1, message: message("continue", 8) });
+    expect(launches).toBe(0);
+    expect(calls.at(-1)?.payload.text).toContain("already running");
+  });
+
+  test("neither controls, an edited control, foreign senders, nor a configured group can launch omp", async () => {
+    let launches = 0;
+    const host = makeHost({ resumeTopic: async () => { launches++; } });
+    for (const command of ["/stop", "/compact", "/model", "/thinking", "/session", "/retry", "/rename@omp_bot new", "/cancel"]) {
+      await handleUpdate(host, { update_id: 1, message: message(command, 8) });
+    }
+    await handleUpdate(host, { update_id: 2, edited_message: message("/stop", 8) });
+    await handleUpdate(host, { update_id: 3, message: { ...message("continue", 8), from: { id: 43 } } });
+    saveAccess({ ...loadAccess(), topicsChat: "-100", groups: { "-100": { requireMention: false, allowFrom: ["42"] } } });
+    claimThread("-100", 8, saved);
+    await handleUpdate(host, { update_id: 4, message: { ...message("continue", 8), chat: { id: -100, type: "supergroup" } } });
+    expect(launches).toBe(0);
+    expect(existsSync(statePath("route", "8"))).toBe(false);
+  });
+
+  test("a registry from a different chat cannot resume even for an identical thread number", async () => {
+    claimThread("43", 8, saved);
+    let launches = 0;
+    await handleUpdate(makeHost({ resumeTopic: async () => { launches++; } }), { update_id: 1, message: message("continue", 8) });
+    expect(launches).toBe(0);
+    expect(existsSync(statePath("route", "8"))).toBe(false);
+  });
+
+  test("a watcher in the same process cannot send a queued turn to a switched session", async () => {
+    claimThread("42", 8, { ...saved, pid: process.pid });
+    const delivered: TgMessage[] = [];
+    const host = makeHost({
+      isDaemon: false,
+      selfPid: process.pid,
+      sessionIdentity: () => ({ sessionId: saved.sessionId, sessionFile: "/other.jsonl" }),
+      deliverLocal: async (msg) => { delivered.push(msg); },
+    });
+    await expect(handleUpdate(host, { update_id: 1, message: message("continue", 8) }, { routed: true }))
+      .rejects.toThrow("switched conversations");
+    expect(delivered).toEqual([]);
   });
 });
 
@@ -388,6 +954,27 @@ describe("shared bridge routing", () => {
 
     expect(sessionCommands).toEqual([]);
     expect(readdirSync(statePath("route", DM_ROUTE_KEY))).toHaveLength(1);
+  });
+
+  test("an identically resumed poller forwards /compact to the live DM owner with topics off", async () => {
+    saveAccess({ ...defaultAccess(), enabled: true, allowFrom: ["42"] });
+    const sessionFile = "/tmp/fleet.jsonl";
+    claimDmOwner({ pid: process.pid, cwd: "/a", name: "fleet", claimedAt: 1, sessionFile });
+    const local: string[] = [];
+    const host = makeHost({
+      isDaemon: false,
+      selfPid: process.pid + 1,
+      sessionIdentity: () => ({ sessionFile }),
+      handleSessionCommand: async (_msg, parsed) => { local.push(parsed.name); return true; },
+    });
+
+    await handleUpdate(host, { update_id: 35, message: message("/compact") });
+
+    expect(local).toEqual([]);
+    const received: TgMessage[] = [];
+    const stop = watchRoute(DM_ROUTE_KEY, (msg) => received.push(msg));
+    stop();
+    expect(received.map((msg) => msg.text)).toEqual(["/compact"]);
   });
 
   test("the daemon forwards untopiced DMs to a live owner", async () => {
@@ -906,18 +1493,6 @@ describe("bot command surface", () => {
 });
 
 describe("status surfaces the DM user-topic-creation setting", () => {
-  let prevHerdr: string | undefined;
-  // runHerdr throws outside a herdr pane, so /status deterministically takes its
-  // catch path here — no subprocess — and the warning must appear in either branch.
-  beforeEach(() => {
-    prevHerdr = process.env.HERDR_ENV;
-    delete process.env.HERDR_ENV;
-  });
-  afterEach(() => {
-    if (prevHerdr === undefined) delete process.env.HERDR_ENV;
-    else process.env.HERDR_ENV = prevHerdr;
-  });
-
   test("/status warns when the bot lets users create DM topics", async () => {
     await handleUpdate(makeHost({ botAllowsUserTopics: () => true }), { update_id: 40, message: message("/status") });
     const reply = calls.find((c) => c.method === "sendMessage" && String(c.payload.text ?? "").includes("Paired owner"));

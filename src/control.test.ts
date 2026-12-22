@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultAccess, loadAccess, saveAccess } from "./access";
 import { type TgCallbackQuery, type TgMessage, TgError } from "./api";
-import { type ControlSpace, type RunHerdr, type TelegramCall, SpawnController, agentNameForSession, createWorktreeOmp, findSessionSpace, formatSessions, listControlSpaces, resumeOmp, sendCommandMessage, spawnOmp, validWorktreeBranch, workspaceDirectoryError } from "./control";
+import { type TelegramCall, SpawnController, formatSessions, sendCommandMessage } from "./control";
+import type { ControlSpace } from "./herdr";
+import { type RunHerdr, agentNameForSession, createWorktreeOmp, findSessionSpace, listControlSpaces, resumeOmp, spawnOmp } from "./herdr-classic";
+import { resumeKey, validWorktreeBranch, workspaceDirectoryError } from "./herdr-cli";
 import type { ThreadRegistry } from "./topics";
 
 const workspaceList = (items: unknown[]): string => JSON.stringify({ result: { workspaces: items } });
@@ -56,6 +59,25 @@ describe("listControlSpaces", () => {
         ompStatuses: [],
       },
     ]);
+  });
+
+  test("the Telegram view counts registered Classic panes, not opted-out sessions in the same directory", async () => {
+    const run: RunHerdr = async (args) => args[0] === "workspace"
+      ? workspaceList([{ workspace_id: "w1", label: "project" }])
+      : paneList([
+          { workspace_id: "w1", pane_id: "p1", agent: "omp", cwd: "/repo", agent_status: "idle", agent_session: { value: "/first.jsonl" } },
+          { workspace_id: "w1", pane_id: "p2", agent: "omp", cwd: "/repo", agent_status: "working", agent_session: { value: "/worker.jsonl" } },
+          { workspace_id: "w1", pane_id: "p3", agent: "omp", cwd: "/repo", agent_status: "blocked" },
+          { workspace_id: "w1", pane_id: "p4", agent: "omp", cwd: "/repo", agent_status: "working", agent_session: { value: "/first.jsonl" } },
+        ]);
+
+    const legacy = { sessionFile: "/first.jsonl", sessionId: "first" };
+    const [space] = await listControlSpaces(run, [{ ...legacy, classicPaneId: "p1" }, { classicPaneId: "p3", sessionId: "new" }]);
+    const [ambiguous] = await listControlSpaces(run, [legacy]);
+
+    expect(space.ompCount).toBe(2);
+    expect(space.ompStatuses).toEqual(["idle", "blocked"]);
+    expect(ambiguous.ompCount).toBe(0);
   });
 
   test("rejects malformed herdr JSON", async () => {
@@ -243,6 +265,7 @@ describe("resumeOmp", () => {
     claimedAt: 1,
     sessionId: "session-id",
     sessionFile: "/sessions/my run.jsonl",
+    profile: "personal",
     workspaceId: "w1",
     workspaceLabel: "active-space",
     workspaceTerminalIds: ["term-a"],
@@ -251,7 +274,7 @@ describe("resumeOmp", () => {
   test("revalidates the saved space and resumes the exact session with shell-safe paths", async () => {
     const calls: string[] = [];
     const base = snapshotRunner(calls);
-    const expected = `pane run w1:p3 omp --cwd '/work/acme'"'"'s repo' --resume '/sessions/my run.jsonl'`;
+    const expected = `pane run w1:p3 OMP_TELEGRAM_RESUME=${resumeKey(entry.sessionFile, entry.sessionId)} '/bin/my omp' --profile 'personal' --cwd '/work/acme'"'"'s repo' --resume '/sessions/my run.jsonl'`;
     const run: RunHerdr = async (args) => {
       const command = args.join(" ");
       if (command === "tab create --workspace w1 --label omp --no-focus") {
@@ -265,17 +288,18 @@ describe("resumeOmp", () => {
       return base(args);
     };
 
-    await expect(resumeOmp(entry, run)).resolves.toEqual({ paneId: "w1:p3" });
+    await expect(resumeOmp(entry, "/bin/my omp", run)).resolves.toEqual({ paneId: "w1:p3" });
     expect(calls).toContain(expected);
   });
 
   test("refuses missing resume metadata and a reused herdr space", async () => {
     const calls: string[] = [];
-    await expect(resumeOmp({ pid: 1, cwd: "/x", name: "x", claimedAt: 0 }, snapshotRunner(calls))).rejects.toThrow(
+    await expect(resumeOmp({ ...entry, profile: undefined }, "/bin/omp", snapshotRunner(calls))).rejects.toThrow("profile");
+    await expect(resumeOmp({ pid: 1, cwd: "/x", name: "x", claimedAt: 0 }, "/bin/omp", snapshotRunner(calls))).rejects.toThrow(
       "no saved omp session identity",
     );
     await expect(
-      resumeOmp({ ...entry, workspaceTerminalIds: ["terminal-from-closed-space"] }, snapshotRunner(calls)),
+      resumeOmp({ ...entry, workspaceTerminalIds: ["terminal-from-closed-space"] }, "/bin/omp", snapshotRunner(calls)),
     ).rejects.toThrow("changed or closed");
     expect(calls.some((command) => command.startsWith("tab create"))).toBe(false);
   });
@@ -439,7 +463,7 @@ describe("sendCommandMessage", () => {
 });
 
 describe("SpawnController", () => {
-  const ownerAccess = { ...defaultAccess(), allowFrom: ["42"] };
+  const ownerAccess = { ...defaultAccess(), enabled: true, allowFrom: ["42"] };
   const ownerMessage: TgMessage = {
     message_id: 7,
     date: 1,
@@ -527,6 +551,75 @@ describe("SpawnController", () => {
   });
 
 
+  test("concurrent choices cannot redirect an existing confirmation", async () => {
+    const destinations: string[] = [];
+    const controller = new SpawnController({
+      getAccess: () => ownerAccess,
+      callTelegram: telegramRecorder([]),
+      listSpaces: async () => [activeSpace, { ...activeSpace, label: "other", workspaceId: "w2" }],
+      spawn: async (space) => {
+        destinations.push(space.workspaceId);
+        return { paneId: "created" };
+      },
+      nonce: () => "choose",
+    });
+    const query = { id: "pick", from: ownerMessage.from!, message: { message_id: 100, chat: ownerMessage.chat } };
+    await controller.start(ownerMessage, "");
+
+    await Promise.all([0, 1].map((n) => controller.handleCallback({ ...query, data: `sp:s:choose:${n}` })));
+    await controller.handleCallback({ ...query, data: "sp:y:choose" });
+
+    expect(destinations).toEqual(["w1"]);
+  });
+
+  test("revoking ownership while Telegram answers a tap cancels the launch", async () => {
+    let access = ownerAccess;
+    const record = telegramRecorder([]);
+    let launches = 0;
+    const controller = new SpawnController({
+      getAccess: () => access,
+      callTelegram: async (method, body) => {
+        if (method === "answerCallbackQuery") access = { ...access, allowFrom: [] };
+        return record(method, body);
+      },
+      listSpaces: async () => [activeSpace],
+      spawn: async () => { launches++; return { paneId: "never" }; },
+      nonce: () => "guard",
+    });
+    await controller.start(ownerMessage, "active-space");
+
+    await controller.handleCallback({ id: "tap", from: ownerMessage.from!, message: { message_id: 100, chat: ownerMessage.chat }, data: "sp:y:guard" });
+
+    expect(launches).toBe(0);
+  });
+
+  test("an old picker cannot launch after the bridge stops or the poll lock changes", async () => {
+    for (const disabled of [true, false]) {
+      let access = ownerAccess;
+      let polling = true;
+      let launches = 0;
+      const controller = new SpawnController({
+        getAccess: () => access,
+        canLaunch: disabled ? undefined : () => polling,
+        callTelegram: telegramRecorder([]),
+        listSpaces: async () => [activeSpace],
+        spawn: async (_space, guard) => {
+          polling = false;
+          guard!();
+          launches++;
+          return { paneId: "never" };
+        },
+        nonce: () => "old",
+      });
+      await controller.start(ownerMessage, "active-space");
+      if (disabled) access = { ...ownerAccess, enabled: false };
+
+      await controller.handleCallback({ id: "tap", from: ownerMessage.from!, message: { message_id: 100, chat: ownerMessage.chat }, data: "sp:y:old" });
+
+      expect(launches).toBe(0);
+    }
+  });
+
   test("consumes a worktree confirmation before creating it", async () => {
     const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
     const created: Array<{ space: string; branch: string }> = [];
@@ -554,7 +647,7 @@ describe("SpawnController", () => {
 
     expect(created).toEqual([{ space: "w1", branch: "tg/smoke" }]);
     expect(calls.some((call) => call.payload.text === "Create worktree tg/smoke from active-space and start omp?")).toBe(true);
-    expect(calls.some((call) => String(call.payload.text).includes("Started omp in new worktree tg/smoke (w2:p1)"))).toBe(true);
+    expect(calls.some((call) => String(call.payload.text).includes("Requested omp in new worktree tg/smoke (w2:p1)"))).toBe(true);
   });
 
   test("rejects invalid branches and non-absolute directory targets before listing spaces", async () => {

@@ -20,15 +20,20 @@ import {
   statePath,
 } from "./access";
 import { acquireLock, type LockOwner, type Logger, Poller, readLockOwner, releaseLock, startLockHeartbeat, tg, webhookConflictHint } from "./api";
-import { type BridgeHost, ensureControlTopic, handleUpdate, syncBotCommands } from "./bridge";
+import { type BridgeHost, ensureControlTopic, handleUpdate, recoverPendingResumes, syncBotCommands } from "./bridge";
 import { SpawnController } from "./control";
 import { DeliveryReporter } from "./delivery";
+import { herdr, type HerdrBackend } from "./herdr";
+import { daemonServerId } from "./herdr-core";
 import { TelegramPromptController } from "./prompts";
 import { SessionCardController } from "./session-status";
 import { isAlive } from "./topics";
 
 export interface DaemonState {
   pid: number;
+  backend?: HerdrBackend["kind"];
+  coreVerified?: boolean;
+  coreServerId?: string;
   version: string;
   startedAt: number;
 }
@@ -57,7 +62,13 @@ export function readDaemonState(): DaemonState | undefined {
     if (!("pid" in parsed) || typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 1) return undefined;
     if (!("version" in parsed) || typeof parsed.version !== "string") return undefined;
     if (!("startedAt" in parsed) || typeof parsed.startedAt !== "number" || !Number.isFinite(parsed.startedAt)) return undefined;
-    return { pid: parsed.pid, version: parsed.version, startedAt: parsed.startedAt };
+    const backend = "backend" in parsed ? parsed.backend : undefined;
+    return {
+      pid: parsed.pid, version: parsed.version, startedAt: parsed.startedAt,
+      ...(backend === "classic" || backend === "core" || backend === "standalone" ? { backend } : {}),
+      ...("coreVerified" in parsed && typeof parsed.coreVerified === "boolean" ? { coreVerified: parsed.coreVerified } : {}),
+      ...("coreServerId" in parsed && typeof parsed.coreServerId === "string" ? { coreServerId: parsed.coreServerId } : {}),
+    };
   } catch {
     return undefined;
   }
@@ -210,12 +221,23 @@ export function ensureDaemon(
   rotateDaemonLog();
   const logFd = openSync(statePath("daemon.log"), "a", 0o600);
   try {
+    // Core terminals outlive the window, not necessarily this poller. Keep the
+    // endpoint, never use a parent's (possibly recycled) address as authority.
+    const env: NodeJS.ProcessEnv = { ...process.env, OMP_TELEGRAM_DAEMON_CHILD: "1" };
+    delete env.OMP_TELEGRAM_CORE_ID;
+    if (env.HC_TERMINAL_SOCKET) {
+      const serverId = daemonServerId(env, sleep);
+      if (serverId) env.OMP_TELEGRAM_CORE_ID = serverId;
+      else warn("Could not verify the launching Core terminal; daemon terminal control disabled");
+      delete env.HC_TERMINAL_ID;
+    }
+    delete env.OMP_TELEGRAM_RESUME;
     const child = spawnDaemon(executable, [join(import.meta.dirname, "daemon.ts")], {
       detached: true,
       stdio: ["ignore", logFd, logFd],
       // Declares what this child is, so a process that somehow boots as a
       // session instead of a daemon still cannot claim a topic (#68).
-      env: { ...process.env, OMP_TELEGRAM_DAEMON_CHILD: "1" },
+      env,
     });
     child.once("error", (err) => warn(`daemon process failed: ${String(err)}`));
     child.unref();
@@ -243,6 +265,7 @@ const log: Logger = {
 
 /** Run the detached long-poll process until disabled or signalled. */
 export async function runDaemon(): Promise<void> {
+  if (process.env.OMP_TELEGRAM === "0") return;
   rotateDaemonLog();
   const existing = readDaemonState();
   if (existing && daemonAlive(existing) && existing.pid !== process.pid) return;
@@ -292,7 +315,13 @@ export async function runDaemon(): Promise<void> {
       // Publish ownership only after the lock is held, so daemon.json.pid always
       // names the live poller — ensureDaemon's version-upgrade path stops exactly
       // that PID, and a starter that loses the lock never claims daemon.json.
-      saveDaemonState({ pid: process.pid, version, startedAt });
+      const backend = herdr();
+      saveDaemonState({
+        pid: process.pid, backend: backend.kind, version, startedAt,
+        ...(backend.kind === "core" ? {
+          coreVerified: !!process.env.OMP_TELEGRAM_CORE_ID, coreServerId: process.env.OMP_TELEGRAM_CORE_ID,
+        } : {}),
+      });
       stopHeartbeat = startLockHeartbeat(lockPath);
 
       let botUsername = "";
@@ -320,13 +349,20 @@ export async function runDaemon(): Promise<void> {
         callTelegram,
         warn: log.warn,
       });
-      const spawnController = new SpawnController({ getAccess: () => loadAccess(log.warn), callTelegram, warn: log.warn });
+      const activePoller = new Poller();
+      const isPolling = () => !stopping && activePoller.running && readLockOwner(lockPath)?.pid === process.pid;
+      const spawnController = new SpawnController({
+        backend,
+        getAccess: () => loadAccess(log.warn), callTelegram, warn: log.warn,
+        canLaunch: (current) => !daemonDisableReason(current, token) && isPolling(),
+      });
       const promptController = new TelegramPromptController({
         callTelegram,
         authorize: (responderId, chatId, chatType) => canAnswerPrompt(responderId, chatId, chatType, loadAccess(log.warn)),
       });
       const host: BridgeHost = {
         isDaemon: true,
+        backend,
         selfPid: process.pid,
         token: () => token,
         botUsername: () => botUsername,
@@ -344,7 +380,7 @@ export async function runDaemon(): Promise<void> {
 
       await syncBotCommands(callTelegram, pairedOwnerId(loadAccess(log.warn))).catch(() => {});
       await ensureControlTopic(host).catch((err) => log.warn(`[telegram daemon] control topic creation failed: ${String(err)}`));
-      poller = new Poller();
+      poller = activePoller;
       fatalState = {};
       poller.start(
         token,
@@ -357,6 +393,7 @@ export async function runDaemon(): Promise<void> {
         },
         log,
       );
+      recoverPendingResumes(host, isPolling);
       log.info(`[telegram daemon] polling as @${botUsername} (pid ${process.pid}, v${version})`);
       const gateTimer = setInterval(() => {
         const reason = daemonDisableReason(loadAccess(log.warn), resolveToken());

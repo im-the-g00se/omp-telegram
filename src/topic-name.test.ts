@@ -104,6 +104,28 @@ describe("topic name synchronization", () => {
     expect(await sync.check("42", topic, desired, callTelegram, log)).toBe(true);
     expect(calls).toHaveLength(1);
   });
+  test("simultaneous creates and edits converge without both owners surrendering the same name", async () => {
+    const registry = loadRegistry();
+    registry.threads["7"].name = "same";
+    registry.threads["8"] = { pid: process.pid, cwd: "/project", name: "same", claimedAt: 2 };
+    saveRegistry(registry);
+    const first = { threadId: 7, name: "same" };
+    const second = { threadId: 8, name: "same" };
+    const other = new TopicNameSync();
+
+    await Promise.all([sync.check("42", first, "same", callTelegram, log), other.check("42", second, "same", callTelegram, log)]);
+
+    expect(calls.map(({ payload }) => payload.message_thread_id)).toEqual([8]);
+    expect(second.name).toBe(`same-${process.pid}`);
+
+    await Promise.all([sync.check("42", first, "new", callTelegram, log), other.check("42", second, "new", callTelegram, log)]);
+
+    const names = Object.values(loadRegistry().threads).map((entry) => entry.name).sort();
+    expect(names).toEqual(["new", `new-${process.pid}`]);
+    expect([first.name, second.name].sort()).toEqual(names);
+    expect(calls.at(-1)?.payload.name).toBe(`new-${process.pid}`);
+  });
+
   test("a collision suffix keeps the word-boundary truncation", () => {
     const desired = "abcdefghijklmnopqrst hello world";
     const registry = loadRegistry();
@@ -133,6 +155,23 @@ describe("topic name synchronization", () => {
     expect(calls).toHaveLength(4);
     expect(sync.running).toBe(false);
   });
+  test("Core follows later idle renames and fits collision suffixes inside Telegram's limit", async () => {
+    const topic = { threadId: 7, name: "old" };
+    sync.configure("core", () => {});
+    await sync.check("42", topic, "first", callTelegram, log);
+    expect(sync.running).toBe(true);
+    const registry = loadRegistry();
+    const long = "x".repeat(127) + "…";
+    registry.threads["8"] = { pid: process.pid, cwd: "/other", name: long, claimedAt: 1 };
+    saveRegistry(registry);
+    await sync.check("42", topic, "x".repeat(160), callTelegram, log);
+    expect(topic.name.endsWith(`-${process.pid}`)).toBe(true);
+    expect(topic.name.length).toBe(128);
+    await sync.check("42", topic, "x".repeat(160), callTelegram, log);
+    expect(calls.map((call) => call.payload.name)).toEqual(["first", topic.name]);
+    expect(sync.running).toBe(true);
+  });
+
   test("a failed space restoration keeps the interval until a retry lands", async () => {
     const topic = { threadId: 7, name: "old" };
     sync.configure("space", () => {});

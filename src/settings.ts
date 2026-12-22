@@ -101,6 +101,15 @@ export const SETTINGS = [
     },
   },
   {
+    key: "filterSubagents",
+    description: "exclude task subagents and worker processes: on (default) | off",
+    values: ["on", "off"],
+    apply(access, value) {
+      access.filterSubagents = value === "on";
+      return undefined;
+    },
+  },
+  {
     key: "profile",
     description: "daemon (headless: explicit output + always-on telegram_ask) | default",
     values: ["daemon", "default"],

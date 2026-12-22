@@ -14,6 +14,8 @@ export type InboundDeliveryState = "received" | "queued" | "accepted" | "failed"
 export interface InboundDeliveryOptions {
   getAccess: () => Access;
   getToken: () => string;
+  /** Stable receiving conversation and route; undefined if no longer authorized. */
+  recipientKey: (msg: TgMessage, access: Access) => string | undefined;
   isBusy: () => boolean;
   sendUserMessage: (
     content: ContentBlock[],
@@ -43,6 +45,7 @@ interface DeliveryWaiter {
 }
 
 type PendingBatch = {
+  recipient: string;
   kind: "text" | "album";
   mediaGroupId?: string;
   messages: TgMessage[];
@@ -117,6 +120,7 @@ export function telegramMessageHint(currentAccess: Access): string {
 export class InboundDelivery {
   readonly #getAccess: () => Access;
   readonly #getToken: () => string;
+  readonly #recipientKey: InboundDeliveryOptions["recipientKey"];
   readonly #isBusy: () => boolean;
   readonly #sendUserMessage: InboundDeliveryOptions["sendUserMessage"];
   readonly #markActive: InboundDeliveryOptions["markActive"];
@@ -129,6 +133,7 @@ export class InboundDelivery {
   constructor(options: InboundDeliveryOptions) {
     this.#getAccess = options.getAccess;
     this.#getToken = options.getToken;
+    this.#recipientKey = options.recipientKey;
     this.#isBusy = options.isBusy;
     this.#sendUserMessage = options.sendUserMessage;
     this.#markActive = options.markActive;
@@ -136,22 +141,24 @@ export class InboundDelivery {
     this.#log = options.log;
   }
   deliver(msg: TgMessage): Promise<void> {
-    const key = deliveryKey(msg);
+    const recipient = this.#recipientKey(msg, this.#getAccess());
+    if (!recipient) return Promise.reject(new Error("Telegram recipient or authorization changed before delivery"));
+    const key = `${deliveryKey(msg)}:${recipient}`;
     if (msg.edited_flag) {
       this.#flushKey(key);
-      return this.#enqueue(key, () => this.#submit([msg]));
+      return this.#enqueue(key, () => this.#submit(recipient, [msg]));
     }
 
     if (msg.media_group_id && msg.photo?.length) {
-      return this.#appendBatch(key, "album", msg, msg.media_group_id);
+      return this.#appendBatch(key, recipient, "album", msg, msg.media_group_id);
     }
 
     if (hasSupportedMedia(msg)) {
       this.#flushKey(key);
-      return this.#enqueue(key, () => this.#submit([msg]));
+      return this.#enqueue(key, () => this.#submit(recipient, [msg]));
     }
 
-    return this.#appendBatch(key, "text", msg);
+    return this.#appendBatch(key, recipient, "text", msg);
   }
 
   /** Submit every pending text/album batch and wait for all queued injections. */
@@ -178,7 +185,7 @@ export class InboundDelivery {
     return media.transcriptText;
   }
 
-  #appendBatch(key: string, kind: PendingBatch["kind"], msg: TgMessage, mediaGroupId?: string): Promise<void> {
+  #appendBatch(key: string, recipient: string, kind: PendingBatch["kind"], msg: TgMessage, mediaGroupId?: string): Promise<void> {
     let pending = this.#pending.get(key);
     if (pending && (pending.kind !== kind || pending.mediaGroupId !== mediaGroupId)) {
       this.#flushKey(key);
@@ -193,6 +200,7 @@ export class InboundDelivery {
       pending.timer = this.#scheduleFlush(key);
     } else {
       this.#pending.set(key, {
+        recipient,
         kind,
         ...(mediaGroupId ? { mediaGroupId } : {}),
         messages: [msg],
@@ -214,7 +222,7 @@ export class InboundDelivery {
     if (!pending) return;
     clearTimeout(pending.timer);
     this.#pending.delete(key);
-    const submitted = this.#enqueue(key, () => this.#submit(pending.messages));
+    const submitted = this.#enqueue(key, () => this.#submit(pending.recipient, pending.messages));
     submitted.then(
       () => pending.waiters.forEach(({ resolve }) => resolve(undefined)),
       (error) => pending.waiters.forEach(({ reject }) => reject(error)),
@@ -236,7 +244,7 @@ export class InboundDelivery {
     return current;
   }
 
-  async #submit(messages: readonly TgMessage[]): Promise<void> {
+  async #submit(recipient: string, messages: readonly TgMessage[]): Promise<void> {
     const media = await Promise.all(messages.map((msg) => this.#downloadMedia(msg)));
     const failures = messages.flatMap((msg, index) => {
       const failure = media[index]?.failure;
@@ -260,19 +268,26 @@ export class InboundDelivery {
       await Promise.all(terminalFailures.map(({ msg, failure }) => this.#report(msg, "failed", failure)));
       return;
     }
-    const content = this.#content(messages, media);
     const access = this.#getAccess();
+    const opts = this.#isBusy() ? { deliverAs: access.deliverAs ?? "followUp" } : undefined;
+    // The debounce, download and transcription can all outlive a session or
+    // permission change. Never inject a stale batch into the new conversation.
+    if (!messages.every((msg) => this.#recipientKey(msg, access) === recipient)) {
+      throw new Error("Telegram recipient or authorization changed before submission");
+    }
     try {
-      await this.#sendUserMessage(
-        content,
-        this.#isBusy() ? { deliverAs: access.deliverAs ?? "followUp" } : undefined,
-      );
+      await this.#sendUserMessage(this.#content(messages, media, access), opts);
     } catch (err) {
       const detail = `Could not submit this message to omp: ${errorDetail(err)}`;
       await Promise.all(messages.map((msg) => this.#report(msg, "failed", detail)));
       throw err;
     }
-    this.#markActive(String(messages[0].chat.id), messageThreadId(messages[0]));
+    // omp may have accepted the turn just before a switch. Acknowledge it,
+    // but do not route the new session's output back to the old sender.
+    const current = this.#getAccess();
+    if (messages.every((msg) => this.#recipientKey(msg, current) === recipient)) {
+      this.#markActive(String(messages[0].chat.id), messageThreadId(messages[0]));
+    }
 
     await Promise.all(messages.map((msg, index) => {
       const failure = media[index]?.failure;
@@ -286,12 +301,12 @@ export class InboundDelivery {
       this.#notifyFailure(msg, `${failure} The remaining text or caption was submitted to omp.`)));
   }
 
-  #content(messages: readonly TgMessage[], media: readonly Media[]): ContentBlock[] {
+  #content(messages: readonly TgMessage[], media: readonly Media[], access: Access): ContentBlock[] {
     const wrappers = messages.map((msg, index) => renderMessage(msg, media[index] ?? {}));
     let text = wrappers.join("\n\n");
     if (!this.#hintSent) {
       this.#hintSent = true;
-      text += telegramMessageHint(this.#getAccess());
+      text += telegramMessageHint(access);
     }
     return [
       { type: "text", text },

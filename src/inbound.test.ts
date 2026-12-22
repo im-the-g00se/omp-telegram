@@ -96,11 +96,13 @@ function telegramMessage(overrides: Partial<TgMessage> = {}): TgMessage {
 
 function createInbound(overrides: {
   busy?: boolean;
+  recipientKey?: (msg: TgMessage, access: Access) => string | undefined;
   sendUserMessage?: (content: ContentBlock[], opts?: { deliverAs: "steer" | "followUp" }) => void | Promise<void>;
 } = {}): InboundDelivery {
   return new InboundDelivery({
     getAccess: () => access,
     getToken: () => "token",
+    recipientKey: overrides.recipientKey ?? (() => "session-1"),
     isBusy: () => overrides.busy ?? false,
     sendUserMessage: overrides.sendUserMessage ?? ((content, opts) => { sent.push({ content, opts }); }),
     markActive: (chatId, threadId) => { active.push({ chatId, threadId }); },
@@ -255,6 +257,64 @@ describe("InboundDelivery", () => {
     expect(texts.filter((text) => text.includes("same-a") && text.includes("same-b"))).toHaveLength(1);
     expect(texts.filter((text) => text.includes("other-sender"))).toHaveLength(1);
     expect(texts.filter((text) => text.includes("other-topic"))).toHaveLength(1);
+  });
+
+  test("a DM debounce cannot merge two conversations or inject the first into the second", async () => {
+    let recipient = "A";
+    const inbound = createInbound({ recipientKey: () => recipient });
+    const first = inbound.deliver(telegramMessage({ text: "private to A" }));
+    recipient = "B";
+    const second = inbound.deliver(telegramMessage({ message_id: 2, text: "only B" }));
+    const outcomes = await Promise.allSettled([first, second, inbound.flush()]);
+    expect(outcomes.map(({ status }) => status)).toEqual(["rejected", "fulfilled", "rejected"]);
+    expect(sent).toHaveLength(1);
+    expect(turnText(sent[0])).toContain("only B");
+    expect(turnText(sent[0])).not.toContain("private to A");
+  });
+
+  test("revocation during a photo download prevents submission even with a caption", async () => {
+    const fetching = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    files.set("photo", {
+      path: "photos/delayed.jpg",
+      body: new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          fetching.resolve();
+          await resumed.promise;
+          controller.enqueue(new Uint8Array([1]));
+          controller.close();
+        },
+      }, { highWaterMark: 0 }),
+    });
+    access.allowFrom = ["7"];
+    const inbound = createInbound({ recipientKey: (_, a) => a.allowFrom[0] });
+    const pending = inbound.deliver(telegramMessage({
+      text: undefined, caption: "private caption",
+      photo: [{ file_id: "photo", file_unique_id: "photo-u", width: 10, height: 10 }],
+    }));
+    await fetching.promise;
+    access.allowFrom = [];
+    resumed.resolve();
+    await expect(pending).rejects.toThrow("authorization changed");
+    expect(sent).toEqual([]);
+    expect(active).toEqual([]);
+  });
+
+  test("late omp acceptance cannot activate an old turn after a switch", async () => {
+    let recipient = "A";
+    const submitting = Promise.withResolvers<void>();
+    const accepted = Promise.withResolvers<void>();
+    const inbound = createInbound({
+      recipientKey: () => recipient,
+      sendUserMessage: () => { submitting.resolve(); return accepted.promise; },
+    });
+    const delivery = inbound.deliver(telegramMessage({ edited_flag: true }));
+    await submitting.promise;
+    recipient = "B";
+    accepted.resolve();
+    await delivery;
+    expect(active).toEqual([]);
+    expect(reports.map(({ state }) => state)).toEqual(["accepted"]);
   });
 
   test("preserves ordering when an album interrupts ordinary messages", async () => {

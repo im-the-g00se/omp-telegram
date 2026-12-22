@@ -46,8 +46,18 @@ describe("DM owner", () => {
     expect(readFileSync(file, "utf8")).toBe(before);
   });
 
+  test("a second process cannot silently take the same live conversation's DMs", () => {
+    const live = owner({ pid: process.pid });
+    claimDmOwner(live);
+
+    const claimed = claimDmOwner(owner({ pid: process.pid + 1 }));
+
+    expect(claimed).toEqual({ ok: false, owner: live });
+    expect(loadDmOwner()).toEqual(live);
+  });
+
   test("the same durable session can refresh its pid after resume", () => {
-    claimDmOwner(owner());
+    claimDmOwner(owner({ pid: 0 }));
     const resumed = owner({ pid: 2002, sessionId: "session-2" });
     expect(claimDmOwner(resumed)).toEqual({ ok: true });
     expect(loadDmOwner()).toEqual(resumed);

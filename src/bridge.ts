@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   type Access,
   controlTopicCreationChat,
@@ -16,12 +18,12 @@ import {
   type TelegramCall,
   type SpawnController,
   formatSessions,
-  listControlSpaces,
-  resumeOmp,
   sendCommandMessage,
 } from "./control";
 import type { DeliveryState } from "./delivery";
+import type { HerdrBackend } from "./herdr";
 import type { TelegramPromptController } from "./prompts";
+import { REATTACH_MS, type ResumeReservation, orphanedResume, reserveResume, resumeKey } from "./resume-lock";
 import { parseSessionCardCallbackId, type SessionCardController } from "./session-status";
 import {
   DM_ROUTE_KEY,
@@ -34,6 +36,7 @@ import {
   loadDmOwner,
   loadRegistry,
   purgeRouteDir,
+  queuedResumeMessage,
   releaseThread,
   sameSession,
   staleThreads,
@@ -145,6 +148,7 @@ const packageVersion = (() => {
 
 export interface BridgeHost {
   isDaemon: boolean;
+  backend: HerdrBackend;
   selfPid: number;
   token(): string;
   botUsername(): string;
@@ -190,16 +194,24 @@ export function canAutoResumeTopic(
   entry: ThreadEntry | undefined,
   commandName?: string,
 ): entry is ThreadEntry {
-  // A rename names a live session; it must not start one.
-  if (commandName === "stop" || commandName === "rename" || !entry) return false;
+  if (!(msg.text ?? msg.caption ?? "").trim() && !msg.photo?.length && !msg.document && !msg.voice &&
+    !msg.audio && !msg.video && !msg.video_note && !msg.sticker) return false;
+  const command = commandName ?? parseBotCommand(msg.text ?? msg.caption ?? "")?.name;
+  if (!entry || msg.bridge_callback_id || (command && (command === "cancel" || Object.hasOwn(KNOWN_COMMANDS, command)))) return false;
+  if (entry.tidyingPid && isAlive(entry.tidyingPid)) return false;
+  if (!msg.is_topic_message || msg.message_thread_id == null || msg.message_thread_id === access.controlThreadId) return false;
   if (!isPairedOwnerDm(String(msg.from?.id ?? ""), String(msg.chat.id), msg.chat.type, access)) return false;
+  if (typeof entry.workspaceId !== "string" || !entry.workspaceId) return false;
+  if (entry.core !== undefined) {
+    return !!entry.core && typeof entry.core.terminalId === "string" && !!entry.core.terminalId &&
+      Number.isFinite(entry.core.createdMs) && typeof entry.sessionFile === "string" && !!entry.sessionFile &&
+      typeof entry.sessionId === "string" && !!entry.sessionId;
+  }
   const hasSession =
     (typeof entry.sessionFile === "string" && entry.sessionFile.length > 0) ||
     (typeof entry.sessionId === "string" && entry.sessionId.length > 0);
   return (
     hasSession &&
-    typeof entry.workspaceId === "string" &&
-    entry.workspaceId.length > 0 &&
     typeof entry.workspaceLabel === "string" &&
     entry.workspaceLabel.length > 0 &&
     Array.isArray(entry.workspaceTerminalIds)
@@ -257,31 +269,76 @@ export async function ensureControlTopic(host: BridgeHost): Promise<void> {
   }
 }
 
-const resumingTopics = new Set<number>();
+const pollingEpochs = new WeakMap<BridgeHost, () => boolean>();
 
-async function waitForResumedOwner(threadId: number, previous: ThreadEntry): Promise<boolean> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    const owner = loadRegistry().threads[String(threadId)];
-    if (isResumedOwner(previous, owner, isAlive)) return true;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const timer = setTimeout(resolve, 250);
-    timer.unref?.();
-    await promise;
-  }
-  return false;
+function resumeAuthorized(msg: TgMessage, threadId: number, entry: ThreadEntry): boolean {
+  const access = loadAccess();
+  return access.enabled && access.topicsChat === String(msg.chat.id) && threadId === msg.message_thread_id &&
+    canAutoResumeTopic(msg, access, entry);
 }
 
-async function resumeStaleTopic(host: BridgeHost, msg: TgMessage, threadId: number, entry: ThreadEntry): Promise<void> {
+function checkResumeTarget(host: BridgeHost, msg: TgMessage, threadId: number, entry: ThreadEntry): "stale" | "live" {
+  if (!resumeAuthorized(msg, threadId, entry)) throw new Error("this topic is no longer authorized");
+  const registry = loadRegistry(host.warn);
+  const current = registry.threads[String(threadId)];
+  const alive = host.alive ?? isAlive;
+  if (registry.chatId !== String(msg.chat.id) || !current) throw new Error("this topic is no longer registered");
+  if (isResumedOwner(entry, current, alive)) return "live";
+  if (!isDeepStrictEqual(current, entry) || alive(current.pid)) throw new Error("the saved topic owner changed");
+  const dm = loadDmOwner(host.warn);
+  if (dm && sameSession(entry, dm) && alive(dm.pid)) throw new Error("this conversation is already running on another route");
+  for (const [id, other] of Object.entries(registry.threads)) {
+    if (id === String(threadId) || !sameSession(entry, other)) continue;
+    if (alive(other.pid)) throw new Error("this conversation is already running on another route");
+    throw new Error("multiple topics identify this conversation; resume it locally to disambiguate");
+  }
+  return "stale";
+}
+
+/** Only an interrupted launch, never a bare backlog, can trigger startup recovery. */
+export function recoverPendingResumes(host: BridgeHost, isPolling: () => boolean): void {
+  if (!isPolling()) return;
+  pollingEpochs.set(host, isPolling);
+  const access = loadAccess(host.warn);
+  const chatId = pairedOwnerId(access);
+  if (!access.enabled || access.dmPolicy === "disabled" || !chatId || access.topicsChat !== chatId) return;
+  const registry = loadRegistry(host.warn);
+  if (registry.chatId !== chatId) return;
+  for (const [id, entry] of Object.entries(registry.threads)) {
+    const threadId = Number(id);
+    if (!Number.isSafeInteger(threadId) || threadId <= 0 || threadId === access.controlThreadId ||
+      (!entry.sessionFile && !entry.sessionId) || (host.alive ?? isAlive)(entry.pid)) continue;
+    try {
+      const key = resumeKey(entry);
+      const prior = orphanedResume(key, chatId, threadId);
+      if (!prior?.intent) continue;
+      const msg = queuedResumeMessage(threadId, entry, (turn) => canAutoResumeTopic(turn, access, entry), undefined, prior.intent.id);
+      if (!msg || !isPolling()) continue;
+      const attempt = reserveResume(key, { chatId, threadId }, { recoverNonce: prior.nonce, isPolling });
+      void resumeStaleTopic(host, msg, threadId, entry, attempt, prior.nonce)
+        .catch((err) => host.warn(`could not recover topic #${threadId}: ${String(err)}`));
+    } catch (err) {
+      host.warn(`could not inspect pending topic #${threadId}: ${String(err)}`);
+    }
+  }
+}
+
+async function resumeStaleTopic(
+  host: BridgeHost,
+  msg: TgMessage,
+  threadId: number,
+  entry: ThreadEntry,
+  attempt: ResumeReservation,
+  recoverNonce?: string,
+): Promise<void> {
+  const isPolling = pollingEpochs.get(host);
   const origin = { chat_id: String(msg.chat.id), message_thread_id: threadId };
-  const notice = await host.callTelegram<TgMessage>("sendMessage", {
-    ...origin,
-    text: "Resuming this topic's saved omp session; messages here are queued...",
-  }).catch(() => undefined);
+  let notice: TgMessage | undefined;
   const report = async (text: string): Promise<void> => {
+    if ((isPolling && !isPolling()) || !resumeAuthorized(msg, threadId, entry)) return;
     if (notice) {
       await host.callTelegram("editMessageText", {
-        chat_id: String(msg.chat.id),
+        chat_id: origin.chat_id,
         message_id: notice.message_id,
         text,
       }).catch(() => {});
@@ -290,15 +347,79 @@ async function resumeStaleTopic(host: BridgeHost, msg: TgMessage, threadId: numb
     }
   };
 
-  try {
-    const started = await resumeOmp(entry);
-    if (!(await waitForResumedOwner(threadId, entry))) {
-      throw new Error(`omp started in pane ${started.paneId}, but it did not reattach to this topic within 30 seconds`);
-    }
-    await report("Session resumed. Delivering queued messages.");
-  } catch (err) {
-    await report(`Could not resume this session: ${err instanceof Error ? err.message : String(err)}`);
+  while (attempt.kind === "recover") {
+    await delay(attempt.delay, undefined, { ref: false });
+    if (isPolling && !isPolling()) return;
+    attempt = reserveResume(resumeKey(entry), { chatId: origin.chat_id, threadId }, { recoverNonce, isPolling });
   }
+  if (attempt.kind === "busy") return;
+  const reservation = attempt;
+  let pendingRegistration = false;
+  let interrupted = false;
+  let launched = false;
+  let outcome: string | undefined;
+
+  // Herdr calls this synchronously after preflight and again before Classic
+  // pane run. Fence every side effect; only the first starts the crash window.
+  const beforeLaunch = (): void => {
+    reservation.launching(() => {
+      const access = loadAccess(host.warn);
+      if (!queuedResumeMessage(threadId, entry, (turn) => canAutoResumeTopic(turn, access, entry), msg, reservation.intentId)) {
+        throw new Error("the original message is no longer waiting for this session");
+      }
+      if (checkResumeTarget(host, msg, threadId, entry) !== "stale") throw new Error("session reattached during startup");
+      if (isPolling && !isPolling()) {
+        interrupted = true;
+        throw new Error("polling ownership changed");
+      }
+    });
+    launched = true;
+  };
+
+  try {
+    if (reservation.deferUntil) await delay(Math.max(0, reservation.deferUntil - Date.now()), undefined, { ref: false });
+    if (isPolling && !isPolling()) return;
+    if (checkResumeTarget(host, msg, threadId, entry) === "live") return;
+    if (recoverNonce === undefined && !host.resumeTopic) {
+      notice = await host.callTelegram<TgMessage>("sendMessage", {
+        ...origin,
+        text: "Resuming this topic's saved omp session; messages here are queued...",
+      }).catch(() => undefined);
+    }
+    if (isPolling && !isPolling()) return;
+    let started: { paneId: string } | undefined;
+    if (host.resumeTopic) {
+      beforeLaunch();
+      await host.resumeTopic(msg, threadId, entry);
+    } else {
+      started = await host.backend.resume(entry, beforeLaunch);
+    }
+    pendingRegistration = true;
+    const deadline = Date.now() + REATTACH_MS;
+    while (true) {
+      const registry = loadRegistry(host.warn);
+      if (registry.chatId !== origin.chat_id || !resumeAuthorized(msg, threadId, entry)) return;
+      const owner = registry.threads[String(threadId)];
+      if (isResumedOwner(entry, owner, host.alive ?? isAlive)) {
+        pendingRegistration = false;
+        break;
+      }
+      if (!started) return;
+      if (!owner || !sameSession(entry, owner)) throw new Error("this topic changed conversations during startup");
+      if (Date.now() >= deadline) {
+        throw new Error(`omp started in pane ${started.paneId}, but it did not reattach to this topic within 30 seconds`);
+      }
+      await delay(250, undefined, { ref: false });
+    }
+    if (started) outcome = "Session resumed. Delivering queued messages.";
+  } catch (err) {
+    outcome = `Could not resume this session: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    // A daemon crash while sending a refusal must not turn it into a retry.
+    if (!launched && isPolling && !isPolling()) interrupted = true;
+    reservation.release(interrupted ? "interrupted" : pendingRegistration ? "pending" : "finished");
+  }
+  if (outcome) await report(outcome);
 }
 
 async function commandReply(host: BridgeHost, access: Access, msg: TgMessage, text: string, useControlTopic = true): Promise<void> {
@@ -340,8 +461,7 @@ async function executeCleanup(
     try {
       const mode = await tidyRemoteTopic(host.callTelegram, topicsChat, threadId);
       if (mode === "deleted") {
-        releaseThread(threadId, entry.pid, host.warn);
-        purgeRouteDir(threadId);
+        if (releaseThread(threadId, entry.pid, host.warn, topicsChat)) purgeRouteDir(threadId);
       }
       cleaned++;
     } catch (err) {
@@ -350,8 +470,7 @@ async function executeCleanup(
         failed++;
         continue;
       }
-      releaseThread(threadId, entry.pid, host.warn); // remote topic already gone
-      purgeRouteDir(threadId);
+      if (releaseThread(threadId, entry.pid, host.warn, topicsChat)) purgeRouteDir(threadId);
       cleaned++;
     }
   }
@@ -601,7 +720,7 @@ export async function handleGlobalCommand(
     } else {
       let text: string;
       try {
-        text = formatSessions(await listControlSpaces(), loadRegistry(host.warn), isAlive);
+        text = formatSessions(await host.backend.list(), loadRegistry(host.warn), isAlive);
       } catch (err) {
         text = `Cannot list omp sessions: ${err instanceof Error ? err.message : String(err)}`;
       }
@@ -663,7 +782,7 @@ export async function handleGlobalCommand(
           ? "\n⚠ Users can create DM topics — disable it in @BotFather (Bot Settings) so /spawn and other commands don't leave stray topics."
           : "";
       try {
-        const spaces = await listControlSpaces();
+        const spaces = await host.backend.list();
         const liveOmp = spaces.reduce((total, space) => total + space.ompCount, 0);
         await commandReply(
           host,
@@ -689,6 +808,7 @@ async function deliverToSession(
   msg: TgMessage,
   parsed: { name: string; args: string } | undefined,
   cardAction = false,
+  routed = false,
 ): Promise<void> {
   if (parsed && host.sessionCards && (await host.sessionCards.handleMessage(msg, parsed, host.sessionIdentity?.()))) return;
   if (
@@ -697,7 +817,7 @@ async function deliverToSession(
     (await host.handleSessionCommand(msg, parsed, cardAction ? { cardAction: true } : undefined))
   ) return;
   if (!host.deliverLocal) return;
-  const directDelivery = !msg.bridge_callback_id && msg.bridge_status_id == null;
+  const directDelivery = !routed && !msg.bridge_callback_id && msg.bridge_status_id == null;
   if (directDelivery) await reportDelivery(host, msg, "received");
   try {
     await host.deliverLocal(msg);
@@ -747,18 +867,57 @@ async function reportDelivery(host: BridgeHost, msg: TgMessage, state: DeliveryS
 async function spoolMessage(
   host: BridgeHost,
   route: number | typeof DM_ROUTE_KEY,
+  target: ThreadEntry,
+  prior: Promise<void> | undefined,
   msg: TgMessage,
   trackDelivery: boolean,
   failureText: string,
-): Promise<boolean> {
+  autoResume = false,
+): Promise<void> {
+  const isPolling = pollingEpochs.get(host);
   if (trackDelivery) {
     await reportDelivery(host, msg, "received");
     // Publish queued before making the payload visible. A fast consumer in
     // another process can report accepted as soon as writeRouted returns.
     await reportDelivery(host, msg, "queued");
   }
+  if (prior) await prior;
+  const fresh = loadAccess(host.warn);
+  if ((!fresh.enabled && (host.isDaemon || (route !== DM_ROUTE_KEY && !(host.alive ?? isAlive)(target.pid)))) ||
+    (route !== DM_ROUTE_KEY && fresh.topicsChat !== String(msg.chat.id)) ||
+    (msg.chat.type === "private" && (route === fresh.controlThreadId ||
+      !isPairedOwnerDm(String(msg.from?.id), String(msg.chat.id), msg.chat.type, fresh)))) {
+    return;
+  }
   try {
-    writeRouted(route, msg);
+    if (isPolling && (!isPolling() || pollingEpochs.get(host) !== isPolling)) return;
+    // A live consumer may detach while Telegram is acknowledging this turn.
+    // Re-evaluate the exact route before publishing, not a bare backlog later.
+    if (!autoResume && route !== DM_ROUTE_KEY) {
+      const registry = loadRegistry(host.warn);
+      const current = registry.threads[String(route)];
+      if (registry.chatId !== String(msg.chat.id) || !current ||
+          (!sameSession(current, target) && !isDeepStrictEqual(current, target))) {
+        throw new Error("the destination conversation changed");
+      }
+      if (!(host.alive ?? isAlive)(current.pid)) {
+        if (!fresh.enabled || !canAutoResumeTopic(msg, fresh, current)) throw new Error("the topic owner disconnected");
+        target = current;
+        autoResume = true;
+      }
+    }
+    if (autoResume && route !== DM_ROUTE_KEY) {
+      const attempt = reserveResume(resumeKey(target), { chatId: String(msg.chat.id), threadId: route }, {
+        isPolling,
+        publish: (intent) => writeRouted(route, msg, target, intent),
+      });
+      if (attempt.kind === "reserved") {
+        void resumeStaleTopic(host, msg, route, target, attempt)
+          .catch((err) => host.warn(`could not resume topic #${route}: ${String(err)}`));
+      }
+    } else {
+      writeRouted(route, msg, target);
+    }
   } catch (err) {
     host.log.warn(`[telegram] route write failed: ${String(err)}`);
     if (trackDelivery) await reportDelivery(host, msg, "failed", "The bridge could not persist the message.");
@@ -771,16 +930,37 @@ async function spoolMessage(
         text: failureText,
       }).catch(() => undefined);
     }
-    return false;
   }
-  return true;
 }
 
-/** Route one Bot API update through the shared control/topic bridge. */
+// Only publication waits for earlier updates. Prompt lookups and delivery
+// reports may finish out of order; consumers must still batch without waiting.
+const publications = new Map<string, Promise<void>>();
+
 export async function handleUpdate(
   host: BridgeHost,
   update: TgUpdate,
   options: { routed?: boolean } = {},
+): Promise<void> {
+  const msg = update.message ?? update.edited_message;
+  if (options.routed || !msg || (!msg.is_topic_message && msg.chat.type !== "private")) {
+    return dispatchUpdate(host, update, options);
+  }
+  const key = `${msg.chat.id}:${msg.message_thread_id ?? DM_ROUTE_KEY}`;
+  const prior = publications.get(key);
+  const pending = dispatchUpdate(host, update, options, prior);
+  const done: Promise<void> = Promise.allSettled([prior, pending]).then(() => {
+    if (publications.get(key) === done) publications.delete(key);
+  });
+  publications.set(key, done);
+  return pending;
+}
+
+async function dispatchUpdate(
+  host: BridgeHost,
+  update: TgUpdate,
+  options: { routed?: boolean },
+  prior?: Promise<void>,
 ): Promise<void> {
   const access = loadAccess(host.warn);
   if (update.callback_query) {
@@ -804,7 +984,7 @@ export async function handleUpdate(
     if (options.routed) await reportDelivery(host, source, "failed", "Direct-message delivery was disabled before the session accepted it.");
     return;
   }
-  const edited = update.message == null;
+  const edited = update.message == null || !!source.edited_flag;
   const msg = edited ? { ...source, edited_flag: true as const } : source;
   let routedCardAction = false;
   if (options.routed) {
@@ -829,12 +1009,23 @@ export async function handleUpdate(
       routedCardAction = true;
     }
   }
-  if (access.controlThreadId == null && access.topicsChat === pairedOwnerId(access)) {
+  // Capture the recipient before any asynchronous prompt/control work.
+  const registry = loadRegistry(host.warn);
+  const owner = msg.chat.type === "private" ? loadDmOwner(host.warn) : undefined;
+  if (!options.routed && access.controlThreadId == null && access.topicsChat === pairedOwnerId(access)) {
     await ensureControlTopic(host).catch((err) => host.warn(`could not create control topic: ${String(err)}`));
   }
-  if (!routedCardAction && (await host.promptController.handleMessage(msg))) return;
+  // A spooled turn has already passed prompt handling at the poller. Repeating
+  // the async lookup can reorder an album or answer a newly opened prompt.
+  if (!options.routed && (await host.promptController.handleMessage(msg))) return;
 
-  const parsed = edited ? undefined : parseBotCommand(msg.text ?? "");
+  const command = edited ? undefined : parseBotCommand(msg.text ?? "");
+  // Unknown slash prompts belong to omp. Do not await asynchronous command
+  // handlers for them: the next album/text part would overtake the prompt.
+  const parsed = command && Object.hasOwn(KNOWN_COMMANDS, command.name) ? command : undefined;
+  if (options.routed && msg.is_topic_message && String(msg.chat.id) !== access.topicsChat) {
+    throw new Error("topic host changed before delivery");
+  }
   if (parsed && consumeOutsidePrivateChat(msg.chat.type, parsed.name) && !routedCardAction) return;
   if (
     msg.chat.type === "private" &&
@@ -853,12 +1044,12 @@ export async function handleUpdate(
   }
 
   const aliveFn = host.alive ?? isAlive;
-  const registry = loadRegistry(host.warn);
   const route = access.topicsChat
     ? decideRoute(msg, access.topicsChat, registry, host.selfPid, aliveFn)
     : { kind: "untopiced" as const };
   if (route.kind !== "untopiced") {
     const threadId = msg.message_thread_id;
+    const entry = registry.chatId === String(msg.chat.id) ? registry.threads[String(threadId)] : undefined;
     const result = routedCardAction ? { action: "allow" as const } : gate(msg, host.botUsername(), access);
     if (result.action === "drop") {
       if (options.routed) await reportDelivery(host, msg, "failed", "The message is no longer authorized for this session.");
@@ -882,6 +1073,8 @@ export async function handleUpdate(
       await spoolMessage(
         host,
         route.threadId,
+        registry.threads[String(route.threadId)],
+        prior,
         msg,
         parsed == null,
         "Could not queue this message for its omp session. It was not delivered; retry after checking the bridge state directory.",
@@ -890,23 +1083,17 @@ export async function handleUpdate(
     }
     if (route.kind === "unowned") {
       if (options.routed) throw new Error("session route no longer has a live owner");
-      const entry = registry.threads[String(route.threadId)];
-      if (canAutoResumeTopic(msg, access, entry, parsed?.name)) {
-        const queued = await spoolMessage(
+      if (access.enabled && canAutoResumeTopic(msg, access, entry, parsed?.name)) {
+        await spoolMessage(
           host,
           route.threadId,
+          entry,
+          prior,
           msg,
-          parsed == null,
+          true,
           "Could not queue this message, so the session was not resumed.",
+          true,
         );
-        if (!queued) return;
-        if (!resumingTopics.has(route.threadId)) {
-          resumingTopics.add(route.threadId);
-          const resume = host.resumeTopic
-            ? host.resumeTopic(msg, route.threadId, entry)
-            : resumeStaleTopic(host, msg, route.threadId, entry);
-          void resume.finally(() => resumingTopics.delete(route.threadId));
-        }
         return;
       }
       const text =
@@ -925,13 +1112,18 @@ export async function handleUpdate(
       return;
     }
     if (route.kind === "local") {
+      if (threadId == null || !entry) throw new Error("local topic route is missing its claim");
+      if (host.sessionIdentity && (entry.sessionFile || entry.sessionId) && !sameSession(entry, host.sessionIdentity())) {
+        throw new Error("local topic owner switched conversations");
+      }
       if (parsed || options.routed) {
-        await deliverToSession(host, msg, parsed, routedCardAction);
+        await deliverToSession(host, msg, parsed, routedCardAction, options.routed);
       } else {
-        if (threadId == null) throw new Error("local topic route is missing its thread id");
         await spoolMessage(
           host,
           threadId,
+          entry,
+          prior,
           msg,
           true,
           "Could not queue this message for its omp session. It was not delivered; retry after checking the bridge state directory.",
@@ -941,14 +1133,15 @@ export async function handleUpdate(
     }
   }
 
-  const owner = msg.chat.type === "private" ? loadDmOwner(host.warn) : undefined;
   const self = host.sessionIdentity?.();
   const ownerIsSelf =
     !!owner &&
     !host.isDaemon &&
-    (owner.pid === host.selfPid ||
-      sameSession(owner, { sessionId: self?.sessionId, sessionFile: self?.sessionFile }));
+    (owner.pid === host.selfPid || (!!self && sameSession(owner, self) && !aliveFn(owner.pid)));
   const foreignOwner = owner && !ownerIsSelf ? owner : undefined;
+  if (options.routed && owner && self && (owner.sessionFile || owner.sessionId) && !sameSession(owner, self)) {
+    throw new Error("DM owner switched conversations");
+  }
 
   if (msg.chat.type === "private" && parsed && !foreignOwner) {
     if (host.isDaemon && (await handleDaemonSessionCommand(host, access, msg, parsed))) return;
@@ -983,6 +1176,8 @@ export async function handleUpdate(
       await spoolMessage(
         host,
         DM_ROUTE_KEY,
+        foreignOwner,
+        prior,
         msg,
         parsed == null,
         "Could not queue this message for the pinned DM owner session. It was not delivered; retry after checking the bridge state directory.",
@@ -1005,15 +1200,17 @@ export async function handleUpdate(
     );
     return;
   }
-  if (ownerIsSelf && !options.routed) {
+  if (owner && ownerIsSelf && !options.routed) {
     await spoolMessage(
       host,
       DM_ROUTE_KEY,
+      owner,
+      prior,
       msg,
       parsed == null,
       "Could not queue this message for this omp session. It was not delivered; retry after checking the bridge state directory.",
     );
     return;
   }
-  await deliverToSession(host, msg, parsed, routedCardAction);
+  await deliverToSession(host, msg, parsed, routedCardAction, options.routed);
 }

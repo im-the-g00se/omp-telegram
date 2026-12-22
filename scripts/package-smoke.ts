@@ -145,6 +145,10 @@ if (registered.events.length === 0) throw new Error("packed extension did not re
   delete env.TELEGRAM_BOT_TOKEN;
   delete env.HERDR_ENV;
   delete env.HERDR_BIN_PATH;
+  delete env.HC_TERMINAL_ID;
+  delete env.HC_TERMINAL_SOCKET;
+  delete env.OMP_TELEGRAM;
+  delete env.OMP_TELEGRAM_RESUME;
   await run([process.execPath, loader, pluginDirectory], workspace, env);
 }
 

@@ -20,8 +20,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
-import { ensureStateDir, statePath } from "./access";
+import { ensureStateDir, isPairedOwnerDm, loadAccess, statePath } from "./access";
 import { type Logger, type TgMessage } from "./api";
+import type { CorePlacement } from "./herdr";
 import { withStateLock } from "./state-lock";
 
 /** A session's claim on one forum topic. Keyed in the registry by thread id. */
@@ -30,6 +31,8 @@ export interface ThreadEntry {
   cwd: string;
   name: string;
   claimedAt: number;
+  /** A clean exit is deleting/closing this topic; it has no consumer. */
+  tidyingPid?: number;
   /** Exact omp conversation to resume when this topic has no live owner. */
   sessionId?: string;
   /** Absolute session file, preferred over the ID when available. */
@@ -38,6 +41,8 @@ export interface ThreadEntry {
   workspaceId?: string;
   workspaceLabel?: string;
   workspaceTerminalIds?: string[];
+  profile?: string;
+  core?: CorePlacement;
 }
 
 /** On-disk registry of topic claims (threads.json). key = String(message_thread_id). */
@@ -132,13 +137,53 @@ function withRegistryLock<T>(mutate: () => T, warn?: (message: string) => void):
   return withStateLock(`${statePath("threads.json")}.lock`, mutate, warn);
 }
 
-/** Read-modify-write a topic claim: records the chat and the owning session. */
-export function claimThread(chatId: string, threadId: number, entry: ThreadEntry, warn?: (msg: string) => void): void {
-  withRegistryLock(() => {
+/** Commit an attachment only if the saved conversation still has the expected
+ * owner (null for a newly created topic). Never create a second route for it. */
+export function claimThread(
+  chatId: string,
+  threadId: number,
+  entry: ThreadEntry,
+  warn?: (msg: string) => void,
+  expected?: ThreadEntry | null,
+): boolean {
+  return withRegistryLock(() => {
     const registry = loadRegistry(warn);
+    // Telegram thread ids are chat-local. Never re-label the old host's claims.
+    if (registry.chatId !== chatId) registry.threads = {};
+    const key = String(threadId);
+    if (expected !== undefined) {
+      const current = registry.threads[key];
+      if (expected) {
+        if (!current || current.pid !== expected.pid || current.claimedAt !== expected.claimedAt) return false;
+        if ((current.pid !== entry.pid && isAlive(current.pid)) || (current.tidyingPid && isAlive(current.tidyingPid))) return false;
+        if (current.sessionId || current.sessionFile) {
+          if (!matchesTarget(current, entry)) return false;
+        } else if (entry.sessionId || entry.sessionFile || current.cwd !== entry.cwd) return false;
+      } else if (current) return false;
+      if (Object.entries(registry.threads).some(([id, other]) => id !== key && sameSession(other, entry))) return false;
+    }
     registry.chatId = chatId;
-    registry.threads[String(threadId)] = entry;
+    registry.threads[key] = entry;
     saveRegistry(registry);
+    return true;
+  }, warn);
+}
+
+/** Refresh or detach a claim only while this process still owns it in the same chat. */
+export function refreshThread(
+  chatId: string,
+  threadId: number,
+  pid: number,
+  entry: ThreadEntry,
+  warn?: (msg: string) => void,
+): boolean {
+  return withRegistryLock(() => {
+    const registry = loadRegistry(warn);
+    const key = String(threadId);
+    if (registry.chatId !== chatId || registry.threads[key]?.pid !== pid) return false;
+    registry.threads[key] = entry;
+    saveRegistry(registry);
+    return true;
   }, warn);
 }
 
@@ -162,13 +207,14 @@ export function renameThread(chatId: string, threadId: number, pid: number, name
  * exact session → thread identity and same-cwd legacy claims for re-adoption
  * without collapsing fresh sessions together.
  */
-export function releaseThread(threadId: number, pid: number, warn?: (msg: string) => void): void {
-  withRegistryLock(() => {
+export function releaseThread(threadId: number, pid: number, warn?: (msg: string) => void, chatId?: string): boolean {
+  return withRegistryLock(() => {
     const registry = loadRegistry(warn);
     const key = String(threadId);
-    if (registry.threads[key]?.pid !== pid) return;
+    if ((chatId !== undefined && registry.chatId !== chatId) || registry.threads[key]?.pid !== pid) return false;
     delete registry.threads[key];
     saveRegistry(registry);
+    return true;
   }, warn);
 }
 
@@ -185,7 +231,7 @@ export function staleThreads(
 ): Array<[number, ThreadEntry]> {
   return Object.entries(r.threads)
     .map(([key, entry]) => [Number(key), entry] as [number, ThreadEntry])
-    .filter(([threadId, entry]) => threadId !== excludeThreadId && !alive(entry.pid))
+    .filter(([threadId, entry]) => threadId !== excludeThreadId && !alive(entry.pid) && !(entry.tidyingPid && alive(entry.tidyingPid)))
     .sort((a, b) => a[0] - b[0]);
 }
 
@@ -273,6 +319,16 @@ export function loadDmOwner(warn?: (msg: string) => void): ThreadEntry | undefin
   return undefined;
 }
 
+/** Detach the exiting process without overwriting a replacement DM owner. */
+export function parkDmOwner(pid: number, warn?: (msg: string) => void): void {
+  ensureStateDir();
+  const file = statePath("dm-owner.json");
+  withStateLock(`${file}.lock`, () => {
+    const owner = loadDmOwner(warn);
+    if (owner?.pid === pid) atomicWriteJson(file, { ...owner, pid: 0 });
+  }, warn);
+}
+
 /** Remove the pinned DM owner without racing another process's claim. */
 export function clearDmOwner(warn?: (msg: string) => void): void {
   ensureStateDir();
@@ -297,17 +353,11 @@ export function claimDmOwner(
     `${file}.lock`,
     () => {
       const existing = loadDmOwner(warn);
-      if (existing && !options.force && existing.pid !== entry.pid && !sameSession(existing, entry)) {
+      if (existing && !options.force && existing.pid !== entry.pid && (isAlive(existing.pid) || !sameSession(existing, entry))) {
         return { ok: false as const, owner: existing };
       }
 
-      const replacement = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-      try {
-        writeFileSync(replacement, JSON.stringify(entry, null, 2) + "\n", { mode: 0o600 });
-        renameSync(replacement, file);
-      } finally {
-        rmSync(replacement, { force: true });
-      }
+      atomicWriteJson(file, entry);
       return { ok: true as const };
     },
     warn,
@@ -330,11 +380,12 @@ export function findAdoptableThread(
 
 /** Whether a newly started process has reattached to the same saved conversation. */
 export function isResumedOwner(previous: ThreadEntry, owner: ThreadEntry | undefined, alive: (pid: number) => boolean): boolean {
-  return !!owner && owner.pid !== previous.pid && alive(owner.pid) && sameSession(previous, owner);
+  return !!owner && owner.pid !== previous.pid && alive(owner.pid) && matchesTarget(previous, owner);
 }
 
 /** Whether a pid is a live process. Mirrors the acquireLock liveness probe. */
 export function isAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0); // throws ESRCH if the process is gone
     return true;
@@ -366,7 +417,7 @@ export function decideRoute(
     return { kind: "untopiced" };
   }
   const threadId = msg.message_thread_id;
-  const entry = r.threads[String(threadId)];
+  const entry = r.chatId === topicsChat ? r.threads[String(threadId)] : undefined;
   if (!entry || !alive(entry.pid)) return { kind: "unowned", threadId };
   if (entry.pid === selfPid) return { kind: "local" };
   return { kind: "forward", threadId, pid: entry.pid };
@@ -393,10 +444,28 @@ export function purgeRouteDir(threadId: number | typeof DM_ROUTE_KEY): void {
 
 type RoutedState = "queued" | "claimed" | "inflight" | "failed" | "uncertain";
 
+type RouteTarget = Pick<ThreadEntry, "sessionFile" | "sessionId" | "pid" | "claimedAt">;
+
+// A known file must never degrade to a matching runtime id. An unidentified
+// v1 claim can only receive messages during that same process's ownership.
+function matchesTarget(target: RouteTarget, owner: ThreadEntry): boolean {
+  if (target.sessionFile) return target.sessionFile === owner.sessionFile;
+  if (target.sessionId) return target.sessionId === owner.sessionId;
+  return !owner.sessionFile && !owner.sessionId && target.pid === owner.pid && target.claimedAt === owner.claimedAt;
+}
+
+function routeOwner(threadId: number | typeof DM_ROUTE_KEY): { owner?: ThreadEntry; chatId?: string } {
+  if (threadId === DM_ROUTE_KEY) return { owner: loadDmOwner() };
+  const registry = loadRegistry();
+  return { owner: registry.threads[String(threadId)], chatId: registry.chatId };
+}
+
 interface RoutedPayload {
   version: 1;
   identity: string;
   msg: TgMessage;
+  target?: RouteTarget;
+  resumeIntent?: string;
   state: RoutedState;
   attempts: number;
   createdAt: number;
@@ -414,7 +483,6 @@ interface AcceptedLedger {
 const ACCEPTED_LEDGER_LIMIT = 256;
 const ROUTED_DELIVERY_ATTEMPTS = 3;
 const ROUTED_RETRY_BASE_MS = 250;
-let lastRouteOrder = 0;
 
 function atomicWriteJson(file: string, value: unknown): void {
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
@@ -498,39 +566,92 @@ function readRoutedPayload(file: string): RoutedPayload | undefined {
   };
 }
 
+/** Read-only startup probe: an interrupted launch is not a delivery retry. */
+export function queuedResumeMessage(
+  threadId: number,
+  entry: ThreadEntry,
+  eligible: (msg: TgMessage) => boolean,
+  expected?: TgMessage,
+  intentId?: string,
+): TgMessage | undefined {
+  const dir = routeDir(threadId);
+  if (!existsSync(dir)) return undefined;
+  const expectedId = expected && deliveryIdentity(expected);
+  return withStateLock(routeLockPath(threadId), () => {
+    const ledger = readAcceptedLedger(threadId);
+    for (const name of readdirSync(dir).sort()) {
+      if (!name.endsWith(".json") || name.startsWith("tmp-") || name === INBOUND_RECEIPT) continue;
+      const file = join(dir, name);
+      let payload: RoutedPayload | undefined;
+      try {
+        payload = readRoutedPayload(file);
+      } catch {
+        // The watcher reports corrupt files; they are never startup evidence.
+        continue;
+      }
+      if (!payload || payload.state !== "queued" || payload.attempts !== 0 || payload.retryAt != null || payload.owner) continue;
+      if (!payload.target || payload.target.sessionFile !== entry.sessionFile || !matchesTarget(payload.target, entry)) continue;
+      const { msg, identity } = payload;
+      if (expectedId !== undefined && identity !== expectedId) continue;
+      if (intentId !== undefined && payload.resumeIntent !== intentId) continue;
+      if (!msg.is_topic_message || msg.message_thread_id !== threadId || msg.from?.is_bot || msg.bridge_callback_id) continue;
+      if (identity !== deliveryIdentity(msg) || ledger.entries.some((item) => item.identity === identity)) continue;
+      const now = Date.now();
+      if (payload.createdAt > now || now - Math.min(payload.createdAt, statSync(file).mtimeMs) > ROUTED_TTL_MS) continue;
+      if (eligible(msg)) return msg;
+    }
+    return undefined;
+  });
+}
+
 /**
  * Durably spool a message once. Duplicate active or previously accepted
  * delivery identities are ignored; edited versions and callback ids are
- * independent identities.
+ * independent identities. Returns true only for a newly persisted message.
  */
-export function writeRouted(threadId: number | typeof DM_ROUTE_KEY, msg: TgMessage): void {
+export function writeRouted(
+  threadId: number | typeof DM_ROUTE_KEY,
+  msg: TgMessage,
+  target = routeOwner(threadId).owner,
+  intent?: { id: string; createdAt: number },
+): boolean {
   const dir = routeDir(threadId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const identity = deliveryIdentity(msg);
-  withStateLock(routeLockPath(threadId), () => {
-    if (readAcceptedLedger(threadId).entries.some((entry) => entry.identity === identity)) return;
+  return withStateLock(routeLockPath(threadId), () => {
+    if (readAcceptedLedger(threadId).entries.some((entry) => entry.identity === identity)) return false;
+    let order = Date.now() * 1000;
     for (const name of readdirSync(dir)) {
       if (!name.endsWith(".json") || name.startsWith("tmp-") || name === INBOUND_RECEIPT) continue;
+      // The route lock orders writers across processes, even in the same millisecond.
+      if (/^\d{16}-/.test(name)) order = Math.max(order, Number(name.slice(0, 16)) + 1);
       try {
-        if (readRoutedPayload(join(dir, name))?.identity === identity) return;
+        if (readRoutedPayload(join(dir, name))?.identity === identity) return false;
       } catch {
         // The watcher owns corrupt-payload reporting and cleanup.
       }
     }
 
     const now = Date.now();
-    lastRouteOrder = Math.max(now * 1000, lastRouteOrder + 1);
     const hash = createHash("sha256").update(identity).digest("hex").slice(0, 20);
-    const file = join(dir, `${String(lastRouteOrder).padStart(16, "0")}-${hash}.json`);
+    const file = join(dir, `${String(order).padStart(16, "0")}-${hash}.json`);
     atomicWriteJson(file, {
       version: 1,
       identity,
       msg,
+      target: target && {
+        sessionFile: target.sessionFile,
+        sessionId: target.sessionId,
+        pid: target.pid,
+        claimedAt: target.claimedAt,
+      },
+      resumeIntent: intent?.id,
       state: "queued",
       attempts: 0,
-      createdAt: now,
+      createdAt: intent?.createdAt ?? now,
       updatedAt: now,
     } satisfies RoutedPayload);
+    return true;
   });
 }
 
@@ -695,6 +816,23 @@ export function watchRoute(
         return { kind: "report", payload, state: "failed", detail: "routed payload expired before handoff" };
       }
       if (payload.retryAt != null && payload.retryAt > now) return undefined;
+
+      const { owner, chatId } = routeOwner(threadId);
+      if (payload.target || owner) {
+        if (!owner || owner.pid !== process.pid) return undefined;
+        // Never guess a legacy envelope's conversation. Session cards carry
+        // their own exact target and are revalidated in the bridge.
+        if (payload.target ? !matchesTarget(payload.target, owner) : !payload.msg.bridge_callback_id) return undefined;
+        const access = loadAccess();
+        const { chat, from, is_topic_message, message_thread_id } = payload.msg;
+        // The live owner may have opted in for this process only (--telegram).
+        // Persistent enablement is required for launching, not for handoff.
+        if (threadId !== DM_ROUTE_KEY) {
+          if (!is_topic_message || message_thread_id !== threadId || chatId !== String(chat.id) || access.topicsChat !== chatId) return undefined;
+          if (chat.type === "private" && threadId === access.controlThreadId) return undefined;
+        } else if (chat.type !== "private" || (is_topic_message && access.topicsChat === String(chat.id))) return undefined;
+        if (chat.type === "private" && !isPairedOwnerDm(String(from?.id), String(chat.id), chat.type, access)) return undefined;
+      }
 
       payload.state = "claimed";
       payload.owner = { pid: process.pid, claimId, claimedAt: now };
@@ -898,21 +1036,31 @@ export function watchRoute(
     for (const name of names) handle(name);
   }
 
-  scan();
-
   let watcher: FSWatcher | undefined;
+  let eventScan: NodeJS.Immediate | undefined;
   try {
-    watcher = watch(dir, () => scan());
+    watcher = watch(dir, () => {
+      // One sorted scan per burst, including our own claim and receipt writes.
+      if (stopped || eventScan) return;
+      eventScan = setImmediate(() => {
+        eventScan = undefined;
+        scan();
+      });
+    });
   } catch (err) {
     warn(`[telegram] watch failed for ${dir}: ${String(err)}`);
   }
 
+  scan();
+  // FSEvents can miss writes just after watch() returns while its stream starts.
+  scheduleScan(100);
   const interval = setInterval(scan, 5000);
   interval.unref?.();
 
   return () => {
     stopped = true;
     watcher?.close();
+    clearImmediate(eventScan);
     clearInterval(interval);
     for (const timer of retryTimers) clearTimeout(timer);
     retryTimers.clear();

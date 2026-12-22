@@ -2,15 +2,18 @@ import { randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Access, controlTopicTarget, loadAccess, pairedOwnerId, statePath } from "./access";
+import { type Access, isPairedOwnerDm, loadAccess, pairedOwnerId, statePath } from "./access";
 import type { TgCallbackQuery, TgMessage } from "./api";
-import { sendCommandMessage, type TelegramCall } from "./control";
-import { DM_ROUTE_KEY, isAlive, writeRouted } from "./topics";
+import { type CommandMessageOptions, sendCommandMessage, type TelegramCall } from "./control";
+import type { CorePlacement } from "./herdr";
+import { DM_ROUTE_KEY, isAlive, loadDmOwner, loadRegistry, writeRouted } from "./topics";
 
 export interface SessionStatusSnapshot {
   pid: number;
   sessionId: string;
   sessionFile?: string;
+  core?: CorePlacement;
+  classicPaneId?: string;
   name: string;
   cwd: string;
   chatId?: string;
@@ -58,8 +61,7 @@ export function parseSessionCardCallbackId(value: string | undefined): SessionCa
   }
 }
 
-
-type InlineKeyboard = { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+type InlineKeyboard = NonNullable<CommandMessageOptions["replyMarkup"]>;
 
 interface SessionCardRecord {
   nonce: string;
@@ -69,6 +71,7 @@ interface SessionCardRecord {
   messageId: number;
   pid: number;
   sessionId: string;
+  sessionFile?: string;
   targetChatId?: string;
   targetThreadId?: number;
   createdAt: number;
@@ -77,6 +80,7 @@ interface SessionCardRecord {
 interface SessionListTarget {
   pid: number;
   sessionId: string;
+  sessionFile?: string;
   chatId?: string;
   threadId?: number;
 }
@@ -185,24 +189,43 @@ function readCards(): SessionCardRecord[] {
   return cards;
 }
 
-function sameTarget(snapshot: SessionStatusSnapshot, target: Pick<SessionCardRecord, "pid" | "sessionId" | "targetChatId" | "targetThreadId">): boolean {
+function sameTarget(snapshot: SessionStatusSnapshot, target: SessionCardRecord): boolean {
   return snapshot.pid === target.pid &&
     snapshot.sessionId === target.sessionId &&
+    snapshot.sessionFile === target.sessionFile &&
     snapshot.chatId === target.targetChatId &&
     snapshot.threadId === target.targetThreadId;
 }
-function currentSessionTarget(access: Access, ownerId: string, snapshot: SessionStatusSnapshot): boolean {
-  if (!snapshot.chatId) return false;
-  if (snapshot.threadId == null) return snapshot.chatId === ownerId;
-  if (snapshot.chatId !== access.topicsChat) return false;
-  return snapshot.chatId === ownerId || Object.hasOwn(access.groups, snapshot.chatId);
+
+// A status file can outlive a claim (e.g. /new in the same process). It is
+// presentation data, never authority to post into a topic or queue a command.
+function currentSessionTarget(access: Access, ownerId: string, snapshot: SessionStatusSnapshot, registry = loadRegistry()): boolean {
+  const { chatId, threadId } = snapshot;
+  if (!chatId) return threadId == null; // read-only session card
+  if (threadId == null) {
+    if (chatId !== ownerId) return false;
+  } else {
+    if (!Number.isSafeInteger(threadId) || threadId <= 0 || chatId !== access.topicsChat || registry.chatId !== chatId) return false;
+    if (chatId === ownerId ? threadId === access.controlThreadId : !Object.hasOwn(access.groups, chatId)) return false;
+  }
+  const claim = threadId == null ? loadDmOwner() : registry.threads[String(threadId)];
+  return claim?.pid === snapshot.pid && claim.sessionId === snapshot.sessionId && claim.sessionFile === snapshot.sessionFile;
 }
 
-function currentCardLocation(access: Access, ownerId: string, card: SessionCardRecord): boolean {
-  return card.cardChatId === ownerId ||
-    (card.cardChatId === access.topicsChat && Object.hasOwn(access.groups, card.cardChatId));
+function sessionListRow(snapshot: SessionStatusSnapshot, nonce: string, ownerId: string): InlineKeyboard["inline_keyboard"][number] {
+  const card = {
+    text: `${snapshot.state === "running" ? "Running" : snapshot.state === "waiting" ? "Waiting" : "Idle"} · ${snapshot.name}`.slice(0, 60),
+    callback_data: `sl:o:${nonce}:${snapshot.pid}`,
+  };
+  if (snapshot.threadId == null) return [card];
+  if (snapshot.chatId === ownerId) {
+    return [card, { text: "Send card to topic", callback_data: `sl:t:${nonce}:${snapshot.pid}` }];
+  }
+  // Bot API supergroup IDs encode the channel number as -10^12 - channel.
+  const chatId = Number(snapshot.chatId);
+  if (!Number.isSafeInteger(chatId) || String(chatId) !== snapshot.chatId || chatId < -1_997_852_516_352 || chatId > -1_000_000_000_001) return [card];
+  return [card, { text: "Open topic", url: `https://t.me/c/${-chatId - 1_000_000_000_000}/${snapshot.threadId}` }];
 }
-
 
 function ageText(timestamp: number, now = Date.now()): string {
   const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
@@ -232,11 +255,13 @@ export function formatSessionCard(snapshot: SessionStatusSnapshot, now = Date.no
   ].join("\n");
 }
 
-function cardKeyboard(nonce: string): InlineKeyboard {
+function cardKeyboard(nonce: string, snapshot: SessionStatusSnapshot): InlineKeyboard {
+  const refresh = { text: "Refresh", callback_data: `sc:r:${nonce}` };
+  if (!snapshot.chatId) return { inline_keyboard: [[refresh]] };
   return {
     inline_keyboard: [
       [
-        { text: "Refresh", callback_data: `sc:r:${nonce}` },
+        refresh,
         { text: "Stop", callback_data: `sc:s:${nonce}` },
       ],
       [
@@ -254,7 +279,7 @@ async function editPublishedCard(callTelegram: TelegramCall, card: SessionCardRe
     ...(card.cardThreadId == null ? {} : { message_thread_id: card.cardThreadId }),
     message_id: card.messageId,
     text: formatSessionCard(snapshot),
-    reply_markup: cardKeyboard(card.nonce),
+    reply_markup: cardKeyboard(card.nonce, snapshot),
   }).catch(() => undefined);
 }
 
@@ -265,13 +290,9 @@ export async function publishSessionStatus(snapshot: SessionStatusSnapshot, call
   if (!callTelegram) return;
   const access = loadAccess();
   const ownerId = pairedOwnerId(access);
-  if (!ownerId || !currentSessionTarget(access, ownerId, snapshot)) return;
+  if (!ownerId || access.dmPolicy === "disabled" || !currentSessionTarget(access, ownerId, snapshot)) return;
   for (const card of readCards()) {
-    if (
-      card.ownerId !== ownerId ||
-      !sameTarget(snapshot, card) ||
-      !currentCardLocation(access, ownerId, card)
-    ) continue;
+    if (card.ownerId !== ownerId || card.cardChatId !== ownerId || !sameTarget(snapshot, card)) continue;
     await editPublishedCard(callTelegram, card, snapshot);
   }
 }
@@ -315,40 +336,41 @@ export class SessionCardController {
   async sendList(msg: TgMessage, text: string): Promise<void> {
     const access = this.#getAccess();
     const ownerId = pairedOwnerId(access);
-    if (!ownerId || String(msg.from?.id ?? "") !== ownerId) return;
-    const statuses = listSessionStatuses(this.#alive);
+    if (!ownerId || !isPairedOwnerDm(String(msg.from?.id), String(msg.chat.id), msg.chat.type, access)) return;
+    const registry = loadRegistry(this.#warn);
+    const statuses = listSessionStatuses(this.#alive).filter((snapshot) => currentSessionTarget(access, ownerId, snapshot, registry));
     const nonce = this.#nonce();
     this.#pruneLists();
-    const replyMarkup: InlineKeyboard | undefined = statuses.length === 0
+    const replyMarkup = statuses.length === 0
       ? undefined
-      : {
-          inline_keyboard: statuses.map((snapshot) => [{
-            text: `${snapshot.state === "running" ? "Running" : snapshot.state === "waiting" ? "Waiting" : "Idle"} · ${snapshot.name}`.slice(0, 60),
-            callback_data: `sl:o:${nonce}:${snapshot.pid}`,
-          }]),
-        };
-    const expectedTarget = controlTopicTarget(access) ?? {
-      chatId: String(msg.chat.id),
-      ...(msg.is_topic_message && msg.message_thread_id != null ? { threadId: msg.message_thread_id } : {}),
-    };
+      : { inline_keyboard: statuses.map((snapshot) => sessionListRow(snapshot, nonce, ownerId)) };
+    // Track the keyboard's actual destination, including fallback to the DM root
+    // and minimal sendMessage responses without a chat or thread.
+    let listThreadId: number | undefined;
     const sent = await sendCommandMessage({
       access,
-      callTelegram: this.#call,
+      callTelegram: (method, payload) => {
+        if (payload.reply_markup) {
+          listThreadId = typeof payload.message_thread_id === "number" ? payload.message_thread_id : undefined;
+        }
+        return this.#call(method, payload);
+      },
       msg,
       text,
       replyMarkup,
       warn: this.#warn,
     });
-    if (!sent || !replyMarkup) return;
-    const sentThreadId = sent.message_thread_id ?? expectedTarget.threadId;
+    if (!sent || !replyMarkup || (sent.chat && String(sent.chat.id) !== ownerId)) return;
+    const sentThreadId = sent.message_thread_id ?? listThreadId;
     this.#lists.set(nonce, {
       ownerId,
-      chatId: String(sent.chat?.id ?? expectedTarget.chatId),
+      chatId: ownerId,
       ...(sentThreadId == null ? {} : { threadId: sentThreadId }),
       messageId: sent.message_id,
       targets: new Map(statuses.map((snapshot) => [snapshot.pid, {
         pid: snapshot.pid,
         sessionId: snapshot.sessionId,
+        sessionFile: snapshot.sessionFile,
         chatId: snapshot.chatId,
         threadId: snapshot.threadId,
       }])),
@@ -364,9 +386,10 @@ export class SessionCardController {
     if (parsed.name !== "session") return false;
     const access = this.#getAccess();
     const ownerId = pairedOwnerId(access);
-    if (!ownerId || String(msg.from?.id ?? "") !== ownerId) return true;
+    if (!ownerId || !isPairedOwnerDm(String(msg.from?.id), String(msg.chat.id), msg.chat.type, access)) return true;
     const candidates = listSessionStatuses(this.#alive).filter((snapshot) =>
-      snapshot.chatId === String(msg.chat.id) &&
+      snapshot.chatId === ownerId &&
+      currentSessionTarget(access, ownerId, snapshot) &&
       snapshot.threadId === (msg.is_topic_message ? msg.message_thread_id : undefined) &&
       (identity?.sessionId ? snapshot.sessionId === identity.sessionId : true) &&
       (identity?.sessionFile ? snapshot.sessionFile === identity.sessionFile : true),
@@ -379,7 +402,7 @@ export class SessionCardController {
       }).catch(() => undefined);
       return true;
     }
-    await this.#sendCard(candidates[0], ownerId, String(msg.chat.id), msg.message_thread_id);
+    await this.#sendCard(candidates[0], ownerId, candidates[0].threadId);
     return true;
   }
 
@@ -390,24 +413,26 @@ export class SessionCardController {
     const message = query.message;
     const access = this.#getAccess();
     const ownerId = pairedOwnerId(access);
-    if (!message || !ownerId || String(query.from.id) !== ownerId) {
+    if (!message || !ownerId || !isPairedOwnerDm(String(query.from.id), String(message.chat.id), message.chat.type, access)) {
       await this.#answer(query.id, "This control is restricted to the paired owner.", true);
       return true;
     }
     return data.startsWith("sl:")
-      ? this.#handleListCallback(query, ownerId)
+      ? this.#handleListCallback(query, access, ownerId)
       : this.#handleCardCallback(query, access, ownerId);
   }
 
-  async #handleListCallback(query: TgCallbackQuery, ownerId: string): Promise<true> {
+  async #handleListCallback(query: TgCallbackQuery, access: Access, ownerId: string): Promise<true> {
     const message = query.message!;
-    const [, action, nonce, pidText] = query.data!.split(":");
+    const [, action, nonce, pidText, extra] = query.data!.split(":");
     this.#pruneLists();
     const picker = this.#lists.get(nonce ?? "");
     const pid = Number(pidText);
     const target = picker?.targets.get(pid);
     if (
-      action !== "o" ||
+      (action !== "o" && action !== "t") ||
+      extra !== undefined ||
+      pidText !== String(pid) ||
       !picker ||
       picker.ownerId !== ownerId ||
       picker.chatId !== String(message.chat.id) ||
@@ -421,17 +446,22 @@ export class SessionCardController {
     const snapshot = readStatus(target.pid);
     if (
       !snapshot ||
+      snapshot.pid !== target.pid ||
       !this.#alive(snapshot.pid) ||
       snapshot.sessionId !== target.sessionId ||
+      snapshot.sessionFile !== target.sessionFile ||
       snapshot.chatId !== target.chatId ||
       snapshot.threadId !== target.threadId ||
-      !currentSessionTarget(this.#getAccess(), ownerId, snapshot)
+      !currentSessionTarget(access, ownerId, snapshot) ||
+      (action === "t" && (snapshot.chatId !== ownerId || snapshot.threadId == null))
     ) {
       await this.#answer(query.id, "That session is no longer available.", true);
       return true;
     }
-    await this.#answer(query.id);
-    await this.#sendCard(snapshot, ownerId, String(message.chat.id), message.message_thread_id);
+    const toTopic = action === "t";
+    const sent = await this.#sendCard(snapshot, ownerId, toTopic ? snapshot.threadId : message.message_thread_id);
+    if (!sent) await this.#answer(query.id, "Could not send the session card.", true);
+    else await this.#answer(query.id, toTopic ? "Card sent to the session topic." : undefined);
     return true;
   }
 
@@ -441,6 +471,7 @@ export class SessionCardController {
     const card = readJson<SessionCardRecord>(cardPath(nonce ?? ""));
     if (
       !card ||
+      card.nonce !== nonce ||
       card.ownerId !== ownerId ||
       card.cardChatId !== String(message.chat.id) ||
       card.cardThreadId !== message.message_thread_id ||
@@ -454,8 +485,7 @@ export class SessionCardController {
       !snapshot ||
       !this.#alive(snapshot.pid) ||
       !sameTarget(snapshot, card) ||
-      !currentSessionTarget(access, ownerId, snapshot) ||
-      !currentCardLocation(access, ownerId, card)
+      !currentSessionTarget(access, ownerId, snapshot)
     ) {
       await this.#answer(query.id, "That exact session is no longer running.", true);
       return true;
@@ -505,36 +535,40 @@ export class SessionCardController {
     return true;
   }
 
-  async #sendCard(snapshot: SessionStatusSnapshot, ownerId: string, chatId: string, threadId?: number): Promise<void> {
+  async #sendCard(snapshot: SessionStatusSnapshot, ownerId: string, threadId?: number): Promise<boolean> {
     const nonce = this.#nonce();
     let sent: TgMessage;
     try {
       sent = await this.#call<TgMessage>("sendMessage", {
-        chat_id: chatId,
+        chat_id: ownerId,
         ...(threadId == null ? {} : { message_thread_id: threadId }),
         text: formatSessionCard(snapshot, this.#now()),
-        reply_markup: cardKeyboard(nonce),
+        reply_markup: cardKeyboard(nonce, snapshot),
       });
     } catch (err) {
       this.#warn(`session card send failed: ${String(err)}`);
-      return;
+      return false;
     }
-    if (typeof sent?.message_id !== "number") return;
+    if (
+      !Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0 ||
+      (sent.chat && String(sent.chat.id) !== ownerId) ||
+      (sent.message_thread_id != null && sent.message_thread_id !== threadId)
+    ) return false;
     const card: SessionCardRecord = {
       nonce,
       ownerId,
-      cardChatId: String(sent.chat?.id ?? chatId),
-      ...(sent.message_thread_id == null
-        ? (threadId == null ? {} : { cardThreadId: threadId })
-        : { cardThreadId: sent.message_thread_id }),
+      cardChatId: ownerId,
+      ...(threadId == null ? {} : { cardThreadId: threadId }),
       messageId: sent.message_id,
       pid: snapshot.pid,
       sessionId: snapshot.sessionId,
+      sessionFile: snapshot.sessionFile,
       ...(snapshot.chatId == null ? {} : { targetChatId: snapshot.chatId }),
       ...(snapshot.threadId == null ? {} : { targetThreadId: snapshot.threadId }),
       createdAt: this.#now(),
     };
     atomicWrite(cardPath(nonce), card);
+    return true;
   }
 
   #pruneLists(): void {
