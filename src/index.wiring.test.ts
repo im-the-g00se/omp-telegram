@@ -153,33 +153,30 @@ async function startBridge(h: Harness, ctx: object = {}): Promise<void> {
 }
 
 describe("bridge eligibility", () => {
-  test("worker registration defaults off, can be opted in, and never overrides OMP_TELEGRAM=0", async () => {
+  test("OMP_TELEGRAM=0 overrides autostart, the CLI flag and subagent opt-in", () => {
+    process.env.OMP_TELEGRAM = "0";
+    writeAccess({ enabled: true, profile: "daemon", filterSubagents: false });
+
+    const disabled = harness([], true);
+
+    expect(disabled.handlers.size).toBe(0);
+    expect(disabled.tools.size).toBe(0);
+    expect(disabled.commands.size).toBe(0);
+  });
+
+  test("filterSubagents can be changed without excluding the main session", async () => {
     writeAccess({});
-    const main = harness([]);
-    const command = main.commands.get("telegram")!;
+    const command = harness([]).commands.get("telegram")!;
     const ctx = { ui: { notify() {} } };
-    const argc = process.argv.length;
-    try {
-      process.argv.push("--config", "/fixtures/worker.yml", "--append-system-prompt=/fixtures/herdr-worker.md");
-      process.env.OMP_TELEGRAM = "1";
-      expect(harness([]).handlers.size).toBe(0);
-      delete process.env.OMP_TELEGRAM;
-      await command.handler("set filterSubagents off", ctx);
-      expect(loadAccess().filterSubagents).toBe(false);
-      expect(harness([]).handlers.has("session_start")).toBe(true);
-      process.env.OMP_TELEGRAM = "0";
-      writeAccess({ enabled: true, profile: "daemon", filterSubagents: false });
-      const disabled = harness([], true);
-      expect(disabled.handlers.size).toBe(0);
-      expect(disabled.tools.size).toBe(0);
-      expect(disabled.commands.size).toBe(0);
-      delete process.env.OMP_TELEGRAM;
-      writeAccess({ filterSubagents: false });
-      await command.handler("set filterSubagents on", ctx);
-      expect(harness([]).handlers.size).toBe(0);
-    } finally {
-      process.argv.length = argc;
-    }
+
+    await command.handler("set filterSubagents off", ctx);
+
+    expect(loadAccess().filterSubagents).toBe(false);
+
+    await command.handler("set filterSubagents on", ctx);
+
+    expect(loadAccess().filterSubagents).toBe(true);
+    expect(harness([]).handlers.has("session_start")).toBe(true);
   });
 
   test.each(["session_start", "before_agent_start"])("rejects a redirected resume at %s before polling or publishing", async (event) => {

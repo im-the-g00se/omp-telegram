@@ -94,20 +94,6 @@ export function daemonServerId(env: NodeJS.ProcessEnv, sleep: (ms: number) => vo
   return undefined;
 }
 
-/** Registration is synchronous. Inspect only our own terminal, never a focused pane.
- * A parent by itself is not a worker marker (ordinary child shells have one too). */
-export function isCoreWorker(env: NodeJS.ProcessEnv): boolean {
-  const id = env.HC_TERMINAL_ID;
-  if (!id || !localTerminal.test(id)) return false;
-  try {
-    const { labels } = terminal(readCore(env, "get", "--json", id), id);
-    return !!(labels["omp.run"] || labels["omp.role"] || labels["team.parent"] || (labels["team.run"] && labels["team.role"]));
-  } catch {
-    // Missing metadata must not disable ordinary Telegram chat.
-    return false;
-  }
-}
-
 function parseSpaces(raw: string): Space[] {
   const data = parseCli(raw, "herdr-app ls") as { spaces?: Array<Space & { machine?: string }> };
   if (!Array.isArray(data?.spaces)) throw new Error("herdr-app ls did not return spaces");
@@ -246,8 +232,7 @@ export function coreBackend({ env, run = runCli, statuses = listSessionStatuses,
         if (ids.length) add(id, entry.workspaceLabel || id, ids, entry.core.folder);
       }
     }
-    // hc ls has no session file, worker labels or opt-out flag. Join only
-    // published main sessions; a shared cwd, a title or a PID is not an identity.
+    // Join only sessions that published a status. A shared cwd, a title or a PID is not an identity.
     for (const snapshot of statuses()) {
       const ref = snapshot.core;
       if (ref?.serverId !== server || ref.socket !== env.HC_TERMINAL_SOCKET) continue;

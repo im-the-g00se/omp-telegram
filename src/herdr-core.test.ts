@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatSessions, SpawnController, type TelegramCall } from "./control";
 import { defaultAccess } from "./access";
-import { herdr, isWorkerProcess, matchesResume } from "./herdr";
+import { herdr, matchesResume } from "./herdr";
 import { coreBackend, daemonServerId } from "./herdr-core";
 import { resumeKey, runCli, type RunCli } from "./herdr-cli";
 import type { SessionStatusSnapshot } from "./session-status";
@@ -225,16 +225,6 @@ describe("select and verify Herdr", () => {
     } finally {
       server.close();
     }
-  });
-
-  test("a parent alone is not a worker; real OMP and team labels are", () => {
-    for (const labels of [{}, { "omp.run": "r", "omp.role": "review" }, { "team.parent": "tp", "team.run": "r", "team.role": "dev" }]) {
-      const raw = JSON.stringify({ ...own, parent: "tp", labels });
-      writeFileSync(join(root, "hc"), `#!/bin/sh\nprintf '%s' '${raw}'\n`, { mode: 0o700 });
-
-      expect(isWorkerProcess([], { PATH: root, HC_TERMINAL_ID: "t7" })).toBe(Object.keys(labels).length > 0);
-    }
-    expect(isWorkerProcess(["omp", "--config=/x/worker.yml", "--append-system-prompt", "/x/worker.md"], {})).toBe(true);
   });
 
   test("does not leak command arguments or stderr into failure notices", async () => {

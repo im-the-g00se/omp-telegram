@@ -279,10 +279,10 @@ after switching. The daemon needs Bun on PATH, but not a live parent terminal.
   is uncertain, check the session locally instead of starting another copy.
 - Both backends count sessions registered with the bridge, not every process
   called `omp`. A session without a Telegram route has a read-only status card.
-- By default built-in task agents, `omp.run`/`omp.role` and `team.parent`
-  workers and worker overlay/prompt pairs do not register. A parent alone
-  does not hide a session. `/telegram set filterSubagents off` opts into team
-  sessions; restart affected processes. `OMP_TELEGRAM=0` always wins.
+- `/telegram set filterSubagents off` includes built-in task subagents.
+  A separate `omp` process is an independent session. To exclude it, launch
+  it with `env OMP_TELEGRAM=0 omp` in the target terminal. This overrides
+  `filterSubagents`, autostart and `--telegram` for that process.
 
 ### `set` keys
 
@@ -291,7 +291,7 @@ after switching. The daemon needs Bun on PATH, but not a live parent terminal.
 | `streaming` | `true` (live preview) \| `false` (per turn) \| `final` (last message only) \| `explicit` (nothing automatic) | `true` |
 | `richMessages` | `off` (MarkdownV2) \| `auto` (rich constructs) \| `on` (prefer rich Markdown) | `off` |
 | `profile` | `daemon` (headless host: forces `explicit`, no idle notify post, `telegram_ask` always on) \| `default` | `default` |
-| `filterSubagents` | `on` (main sessions only) \| `off` | `on` |
+| `filterSubagents` | `on` (exclude built-in task subagents) \| `off` | `on` |
 | `deliverAs` | `steer` \| `followUp` — how inbound queues while the agent is busy | `followUp` |
 | `chunkMode` | `length` \| `newline` | `newline` |
 | `textChunkLimit` | `1`–`4096`; also caps rich source when explicitly set | unset (4096 legacy; 32768 whole rich) |
@@ -701,7 +701,7 @@ the herdr agent/space/folder name in space mode, inside one operator-chosen chat
   its existing topic instead of creating a duplicate; a second live session in the same
   directory gets a `<name>-<pid>` topic. Sessions already running when topics are first
   enabled must reload or restart before they claim one.
-- Task subagents run inside their parent omp process and do not claim their own
+- By default, task subagents running inside their parent omp process do not claim their own
   topics; their progress and final result stay in the parent session topic.
 - A message inside a configured topic follows the route claimed by that topic.
   The bridge durably queues cross-process handoff and waits for the owning

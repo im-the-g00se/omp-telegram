@@ -102,7 +102,7 @@ export const SETTINGS = [
   },
   {
     key: "filterSubagents",
-    description: "exclude task subagents and worker processes: on (default) | off",
+    description: "exclude built-in task subagents: on (default) | off",
     values: ["on", "off"],
     apply(access, value) {
       access.filterSubagents = value === "on";

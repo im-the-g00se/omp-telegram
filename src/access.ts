@@ -24,7 +24,7 @@ export type GroupPolicy = { requireMention: boolean; allowFrom: string[] };
 export type Access = {
   /** Autostart the bot on session_start (default false). */
   enabled: boolean;
-  /** Exclude task subagents and external worker processes unless explicitly disabled. */
+  /** Exclude built-in task subagents unless explicitly disabled. */
   filterSubagents?: boolean;
   /** DM handling. Default "pairing". */
   dmPolicy: "pairing" | "allowlist" | "disabled";

@@ -39,7 +39,7 @@ import {
 } from "./api";
 import { type BridgeHost, clearOwnerBotCommands, ensureControlTopic as ensureBridgeControlTopic, handleUpdate, recoverPendingResumes, syncBotCommands, tidyRemoteTopic } from "./bridge";
 import { SpawnController, sendCommandMessage } from "./control";
-import { type CurrentSpace, herdr, isWorkerProcess, matchesResume } from "./herdr";
+import { type CurrentSpace, herdr, matchesResume } from "./herdr";
 import { daemonAlive, daemonDisableReason, ensureDaemon, readDaemonState } from "./daemon";
 import { pruneInbox } from "./inbox";
 import { Outbound, OutboundDeliveryError } from "./outbound";
@@ -506,7 +506,6 @@ function errorResult(text: string): { content: ContentBlock[]; isError: true } {
 export default function telegramExtension(pi: ExtensionAPI): void {
   if (process.env.OMP_TELEGRAM === "0") return;
   let access = loadAccess();
-  if (access.filterSubagents !== false && isWorkerProcess()) return;
 
   const backend = herdr();
   const T = pi.typebox.Type;

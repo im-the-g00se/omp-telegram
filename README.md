@@ -20,7 +20,8 @@ Core launches use `--session-id` and auto-resume requires `omp session lease`
 (omp 19.8.9). See [Herdr App](docs/guide.md#herdr-app) for offline limits.
 
 Set `OMP_TELEGRAM=0` to disable the bridge for one process, even with autostart
-enabled. Task subagents and marked team workers are excluded by default.
+enabled. Built-in task subagents are excluded by default. Launch separate
+workers with `env OMP_TELEGRAM=0 omp` to keep them out of Telegram.
 
 ## 1. Install
 

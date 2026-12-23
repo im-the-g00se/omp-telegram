@@ -1,5 +1,5 @@
 import { classic } from "./herdr-classic";
-import { coreBackend, isCoreWorker } from "./herdr-core";
+import { coreBackend } from "./herdr-core";
 import { resumeKey } from "./herdr-cli";
 import type { ThreadEntry } from "./topics";
 
@@ -83,15 +83,6 @@ const standalone: HerdrBackend = {
 export function herdr(env: NodeJS.ProcessEnv = process.env): HerdrBackend {
   if (env.HC_TERMINAL_ID || env.HC_TERMINAL_SOCKET) return coreBackend({ env });
   return env.HERDR_ENV === "1" ? classic : standalone;
-}
-
-export function isWorkerProcess(argv = process.argv, env: NodeJS.ProcessEnv = process.env): boolean {
-  // Classic awesome-worker and OMP workers also use an explicit overlay + prompt.
-  const option = (name: string, value: RegExp) => argv.some((arg, index) =>
-    arg === name ? value.test(argv[index + 1] ?? "") : arg.startsWith(`${name}=`) && value.test(arg.slice(name.length + 1)),
-  );
-  return (option("--config", /(?:^|\/)worker\.yml$/) &&
-    option("--append-system-prompt", /(?:^|\/)(?:herdr-)?worker\.md$/)) || isCoreWorker(env);
 }
 
 /** OMP can follow a continuation or fork a moved session instead of opening the requested file. */
