@@ -90,6 +90,8 @@ export type Access = {
   notifyChat?: string;
   /** Chat hosting per-session topics (a DM with the bot's forum-topic mode enabled, or a forum supergroup). Presence enables topics mode. Set via `/telegram topics`. */
   topicsChat?: string;
+  /** Create new local session topics automatically unless explicitly disabled. */
+  topicsAuto?: boolean;
   /** Tidy this session's topic on clean exit: delete it in a DM host, close it in a forum supergroup. Set via /telegram topics tidy. */
   topicsTidy?: boolean;
   /** Topic naming: space (default) keeps herdr/folder titles; session follows omp session names. */
@@ -325,6 +327,7 @@ export function loadAccess(warn?: (msg: string) => void): Access {
         : undefined,
       notifyChat: parsed.notifyChat,
       topicsChat: parsed.topicsChat,
+      topicsAuto: typeof parsed.topicsAuto === "boolean" ? parsed.topicsAuto : undefined,
       topicsTidy: parsed.topicsTidy,
       topicsNames: parsed.topicsNames === "session" ? "session" : "space",
       controlThreadId: parsed.controlThreadId,

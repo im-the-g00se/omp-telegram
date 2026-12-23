@@ -284,6 +284,7 @@ describe("Core destinations and topics", () => {
     expect(argv.slice(-7, -1)).toEqual(["/bin/omp", "--profile", "test", "--cwd", root, "--session-id"]);
     expect(argv).toContain("PI_CODING_AGENT_DIR=");
     expect(argv).toContain("OMP_TELEGRAM_RESUME=");
+    expect(argv).toContain("OMP_TELEGRAM_SPAWN=1");
   });
 
   test("opens an explicit local directory and creates a Git worktree using distinct arguments", async () => {
@@ -303,6 +304,7 @@ describe("Core destinations and topics", () => {
       const request = JSON.parse(calls.find((call) => call[2] === "space.new")![3]);
       expect(request).toMatchObject({ folder: root, machine: "", focus: false });
       expect(request.argv).toContain(root);
+      expect(request.argv).toContain("OMP_TELEGRAM_SPAWN=1");
       expect(create.calls).toContainEqual(["git", "-C", root, "worktree", "add", "-b", "feature/x", "--", path, "HEAD"]);
       expect(JSON.parse(create.calls.find((call) => call[2] === "space.new")![3])).toMatchObject({ folder: path, focus: false });
       await expect(adapter.createWorktree(source, "../escape")).rejects.toThrow("Invalid worktree");
@@ -320,6 +322,7 @@ describe("Core destinations and topics", () => {
       const launch = calls.find((call) => call[1] === "run")!;
       expect(launch.slice(-7)).toEqual(["/bin/omp", "--profile", "personal", "--cwd", root, "--resume", entry.sessionFile!]);
       expect(launch).not.toContain("herdr.tab=tb-old");
+      expect(launch).not.toContain("OMP_TELEGRAM_SPAWN=1");
       process.env.OMP_TELEGRAM_RESUME = resumeKey(entry.sessionFile!, entry.sessionId!);
       expect(launch).toContain(`OMP_TELEGRAM_RESUME=${process.env.OMP_TELEGRAM_RESUME}`);
       expect(matchesResume(entry)).toBe(true);

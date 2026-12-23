@@ -178,12 +178,13 @@ export async function agentNameForSession(
 }
 
 type HerdrSpaceRef = Pick<ControlSpace, "workspaceId" | "label" | "terminalIds">;
+const spawnCommand = "OMP_TELEGRAM_SPAWN=1 omp";
 
 /** Revalidate a space snapshot, create an unfocused tab, and run one shell command. */
 export async function spawnOmp(
   expected: HerdrSpaceRef,
   run: RunHerdr = runHerdr,
-  command = "omp",
+  command = spawnCommand,
 ): Promise<{ paneId: string }> {
   const current = await listControlSpaces(run);
   const space = current.find(
@@ -290,7 +291,7 @@ export async function createWorktreeOmp(
     "--json",
   ]);
   const paneId = await resolveCreatedPane(raw, "worktree create", new Set(spaces.map((space) => space.workspaceId)), run);
-  await run(["pane", "run", paneId, "omp"]);
+  await run(["pane", "run", paneId, spawnCommand]);
   return { paneId };
 }
 
@@ -301,7 +302,7 @@ export async function createWorkspaceOmp(cwd: string, run: RunHerdr = runHerdr):
   const spaces = await listControlSpaces(run);
   const raw = await run(["workspace", "create", "--cwd", cwd, "--no-focus"]);
   const paneId = await resolveCreatedPane(raw, "workspace create", new Set(spaces.map((space) => space.workspaceId)), run);
-  await run(["pane", "run", paneId, "omp"]);
+  await run(["pane", "run", paneId, spawnCommand]);
   return { paneId };
 }
 

@@ -160,7 +160,7 @@ describe("spawnOmp", () => {
         calls.push(command);
         return JSON.stringify({ result: { tab: { tab_id: "w1:t3" }, root_pane: { pane_id: "w1:p3" } } });
       }
-      if (command === "pane run w1:p3 omp") {
+      if (command === "pane run w1:p3 OMP_TELEGRAM_SPAWN=1 omp") {
         calls.push(command);
         return "";
       }
@@ -169,7 +169,7 @@ describe("spawnOmp", () => {
 
     await expect(spawnOmp({ ...activeSpace, terminalIds: [] }, run)).resolves.toEqual({ paneId: "w1:p3" });
     expect(calls).toContain("tab create --workspace w1 --label omp --no-focus");
-    expect(calls).toContain("pane run w1:p3 omp");
+    expect(calls).toContain("pane run w1:p3 OMP_TELEGRAM_SPAWN=1 omp");
   });
 
   test("refuses a stale picker selection before creating a tab", async () => {
@@ -195,7 +195,7 @@ describe("spawnOmp", () => {
       if (command.startsWith("tab create")) {
         return JSON.stringify({ result: { tab: { tab_id: "w1:t3" }, root_pane: { pane_id: "w1:p3" } } });
       }
-      if (command === "pane run w1:p3 omp") throw new Error("run failed");
+      if (command === "pane run w1:p3 OMP_TELEGRAM_SPAWN=1 omp") throw new Error("run failed");
       if (command === "tab close w1:t3") return "";
       calls.pop();
       return base(args);
@@ -246,14 +246,14 @@ describe("new herdr destinations", () => {
       if (command === "worktree create --workspace w1 --branch tg/smoke --no-focus --json") {
         return JSON.stringify({ result: {} });
       }
-      if (command === "pane run w2:p1 omp") return "";
+      if (command === "pane run w2:p1 OMP_TELEGRAM_SPAWN=1 omp") return "";
       throw new Error(`unexpected command: ${command}`);
     };
 
     await expect(createWorktreeOmp({ ...activeSpace, ompCount: 0, terminalIds: ["term-a"] }, "tg/smoke", run)).resolves.toEqual({
       paneId: "w2:p1",
     });
-    expect(calls).toContain("pane run w2:p1 omp");
+    expect(calls).toContain("pane run w2:p1 OMP_TELEGRAM_SPAWN=1 omp");
   });
 });
 

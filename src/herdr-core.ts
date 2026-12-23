@@ -295,6 +295,7 @@ export function coreBackend({ env, run = runCli, statuses = listSessionStatuses,
     const state = env.OMP_TELEGRAM_STATE_DIR ?? join(profilePaths.home, ".omp", "agent", "telegram");
     return ["/usr/bin/env", ...Object.entries(vars).map(([name, value]) => `${name}=${value}`),
       `OMP_TELEGRAM_STATE_DIR=${resolve(state)}`, `OMP_TELEGRAM_RESUME=${resume?.key ?? ""}`,
+      `OMP_TELEGRAM_SPAWN=${resume ? "" : "1"}`,
       bin, "--profile", vars.OMP_PROFILE, "--cwd", cwd,
       ...(resume ? ["--resume", resume.file] : ["--session-id", randomUUID()])];
   }

@@ -169,7 +169,8 @@ describe("/telegram argument completions", () => {
   });
 
   test("completes nested subcommands past the first token", () => {
-    expect(labels("topics ")).toEqual(["on", "off", "status", "tidy", "names"]);
+    expect(labels("topics ")).toEqual(["on", "off", "status", "auto", "tidy", "names"]);
+    expect(labels("topics auto ")).toEqual(["on", "off", "status"]);
     expect(labels("topics ti")).toEqual(["tidy"]);
     expect(labels("topics tidy ")).toEqual(["on", "off", "status"]);
     expect(labels("topics names ")).toEqual(["session", "space", "status"]);

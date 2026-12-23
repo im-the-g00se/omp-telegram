@@ -148,7 +148,12 @@ const TELEGRAM_ARGS: CompletionNode = {
   set: SETTINGS_GRAMMAR,
   notify: { off: null, away: null, always: null, status: null, clear: null },
   own: { status: null, clear: null },
-  topics: { on: null, off: null, status: null, tidy: { on: null, off: null, status: null }, names: { session: null, space: null, status: null } },
+  topics: {
+    on: null, off: null, status: null,
+    auto: { on: null, off: null, status: null },
+    tidy: { on: null, off: null, status: null },
+    names: { session: null, space: null, status: null },
+  },
 };
 const SUBCOMMANDS = Object.keys(TELEGRAM_ARGS);
 
@@ -505,6 +510,10 @@ function errorResult(text: string): { content: ContentBlock[]; isError: true } {
 
 export default function telegramExtension(pi: ExtensionAPI): void {
   if (process.env.OMP_TELEGRAM === "0") return;
+  // /spawn requests a topic for the initial conversation only, not for
+  // subsequent navigation, child processes or the detached poller.
+  let spawned = process.env.OMP_TELEGRAM_SPAWN === "1";
+  if (spawned) delete process.env.OMP_TELEGRAM_SPAWN;
   let access = loadAccess();
 
   const backend = herdr();
@@ -539,7 +548,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   // also replace a pending claim without stopping the shared poller.
   let routeEpoch = 0;
   let routeSession: Pick<ThreadEntry, "sessionId" | "sessionFile"> | undefined;
-  let pendingTopic: { chatId: string; task: Promise<void> } | undefined;
+  let pendingTopic: { chatId: string; explicit: boolean; task: Promise<void> } | undefined;
   let previousHost = access.topicsChat;
   const topicNameSync = new TopicNameSync();
   let syncedTopicName: string | undefined;
@@ -760,9 +769,13 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     if (topic?.chatId !== chatId || threadId !== topic.threadId) return undefined;
     if (!releaseThread(threadId, process.pid, warn, chatId)) return undefined;
     parkTopic();
+    const epoch = routeEpoch;
     await ensureTopic(lastCtx);
+    if (epoch !== routeEpoch) return undefined;
     const fresh = topicFor(loadAccess(warn));
-    return fresh?.chatId === chatId ? fresh.threadId : undefined;
+    if (fresh?.chatId === chatId) return fresh.threadId;
+    if (lastCtx) await updateSessionStatus(lastCtx, undefined, true);
+    return undefined;
   });
 
   function bridgeEnabled(a: Access): boolean {
@@ -906,7 +919,9 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     }
     const daemon = ensureDaemon(warn);
     outbound.setToken(token); // outbound (telegram_send/react, idle pings) works even when another session holds the poll lock
-    await ensureTopic(ctx);
+    const requestTopic = spawned;
+    spawned = false;
+    await ensureTopic(ctx, requestTopic);
     if (stopped || startup !== pollingEpoch) return;
     if (!access.topicsChat && route === routeEpoch) await captureOwnSpace(ctx);
     if (stopped || startup !== pollingEpoch) return;
@@ -1057,10 +1072,11 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     const epoch = routeEpoch;
     const topic = ownTopic;
     const settings = loadAccess(warn);
-    if (token && ctx && !pendingTopic && topic?.chatId !== settings.topicsChat && bridgeEnabled(settings)) {
+    const deferred = !topic && settings.topicsAuto === false && settings.topicsChat === previousHost;
+    if (!deferred && token && ctx && !pendingTopic && topic?.chatId !== settings.topicsChat && bridgeEnabled(settings)) {
       await ensureTopic(ctx);
       if (stopped || epoch !== routeEpoch) return;
-      if (!settings.topicsChat) watchPlacement();
+      if (!ownTopic) watchPlacement();
       await updateSessionStatus(ctx, undefined, true);
       return;
     }
@@ -1237,18 +1253,22 @@ export default function telegramExtension(pi: ExtensionAPI): void {
 
   /**
    * Claim this session's forum topic once. Exact saved-session identity wins.
-   * A missing remote topic is forgotten and replaced; otherwise create a topic.
+   * Manual mode still reattaches saved conversations. Only /away and /spawn
+   * can request a new topic, including during an in-flight placement lookup.
    */
-  async function ensureTopic(ctx?: ExtensionContext): Promise<void> {
+  async function ensureTopic(ctx?: ExtensionContext, explicit = false): Promise<void> {
     access = loadAccess(warn);
     const chatId = access.topicsChat;
     observeTopicHost(chatId);
     if (ownTopic && ownTopic.chatId !== chatId) parkTopic();
     if (!chatId || !token || stopped || ownTopic) return;
-    if (pendingTopic?.chatId === chatId) return pendingTopic.task;
+    if (pendingTopic?.chatId === chatId) {
+      pendingTopic.explicit ||= explicit;
+      return pendingTopic.task;
+    }
     const valid = (): boolean => pendingTopic?.task === task && !stopped && loadAccess(warn).topicsChat === chatId;
     const task = claimTopic(ctx, chatId, valid);
-    pendingTopic = { chatId, task };
+    pendingTopic = { chatId, explicit, task };
     try {
       await task;
     } finally {
@@ -1334,8 +1354,12 @@ export default function telegramExtension(pi: ExtensionAPI): void {
           topicNameSync.stop();
           ownTopic = undefined;
           if (!releaseThread(threadId, process.pid, warn, chatId)) return;
-          warn(`saved topic #${threadId} no longer exists in Telegram; creating a replacement`);
+          warn(`saved topic #${threadId} no longer exists in Telegram`);
         }
+      }
+      if (!pendingTopic?.explicit && loadAccess(warn).topicsAuto === false) {
+        watchPlacement();
+        return;
       }
       name = availableTopicName(desired, loadRegistry(warn), undefined, process.pid, isAlive, sessionNames ? undefined : SPACE_NAME_MAX);
       const topic = await tg<{ message_thread_id: number }>(token, "createForumTopic", { chat_id: chatId, name });
@@ -1671,7 +1695,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     const dmMode = a.topicsChat && isDmChat(a.topicsChat) ? ` · DM topic-mode: ${botHasTopics === undefined ? "?" : botHasTopics ? "on" : "off"}` : "";
     const topic = topicFor(a);
     lines.push(
-      `Topics: ${a.topicsChat ?? "off"}${topic ? ` · this session: #${topic.threadId} (${topic.name})` : ""}${dmMode} · sessions: ${liveSessions}/${Object.keys(reg.threads).length}`,
+      `Topics: ${a.topicsChat ?? "off"}${topic ? ` · this session: #${topic.threadId} (${topic.name})` : ""}${dmMode} · auto: ${a.topicsAuto === false ? "off" : "on"} · sessions: ${liveSessions}/${Object.keys(reg.threads).length}`,
     );
     lines.push(dmOwnerStatus());
     try {
@@ -1950,6 +1974,22 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     const v = arg.trim();
     let a = loadAccess(warn);
     access = a;
+    if (/^auto(\s|$)/.test(v)) {
+      const sub = v.slice(4).trim().toLowerCase();
+      if (sub === "on" || sub === "off") {
+        access = a = updateAccess((current) => { current.topicsAuto = sub === "on"; }, warn);
+        if (sub === "on" && a.topicsChat && token && bridgeEnabled(a) && !topicFor(a)) {
+          await ensureTopic(ctx);
+          if (epoch !== routeEpoch) return;
+          await updateSessionStatus(ctx, undefined, true);
+        }
+      } else if (sub && sub !== "status") {
+        ctx.ui.notify("usage: /telegram topics auto on | off | status", "warning");
+        return;
+      }
+      ctx.ui.notify(`telegram: topics auto ${a.topicsAuto === false ? "off" : "on"}`, "info");
+      return;
+    }
     if (/^names(\s|$)/.test(v)) {
       const sub = v.slice(5).trim().toLowerCase();
       if (sub === "session" || sub === "space") {
@@ -2002,7 +2042,7 @@ export default function telegramExtension(pi: ExtensionAPI): void {
       access = a = updateAccess((current) => { current.topicsChat = chatId; }, warn);
       observeTopicHost(chatId);
       ensureDaemon(warn);
-      ctx.ui.notify(`telegram: topics on in ${where} — claiming this session's topic`, "info");
+      ctx.ui.notify(`telegram: topics on in ${where} — ${a.topicsAuto === false ? "use /away to create a session topic" : "claiming this session's topic"}`, "info");
       if (!token) {
         ctx.ui.notify("telegram: topics armed, but the bridge isn't running — run /telegram on", "warning");
         return;
@@ -2040,9 +2080,9 @@ export default function telegramExtension(pi: ExtensionAPI): void {
     }
     const topic = topicFor(a);
     const owned = topic ? ` · this session: #${topic.threadId} (${topic.name})` : "";
-    if (!a.topicsChat) return ctx.ui.notify("usage: /telegram topics on | <chat_id> | off | tidy on|off | names session|space", "info");
+    if (!a.topicsChat) return ctx.ui.notify("usage: /telegram topics on | <chat_id> | off | auto on|off | tidy on|off | names session|space", "info");
     const dmMode = isDmChat(a.topicsChat) ? ` · DM forum-topic mode: ${botHasTopics === undefined ? "unknown" : botHasTopics ? "on" : "off"}` : "";
-    ctx.ui.notify(`telegram: topicsChat = ${a.topicsChat}${owned}${dmMode} · tidy: ${a.topicsTidy ? "on" : "off"} · names: ${a.topicsNames ?? "space"} · control: ${a.controlThreadId != null ? `#${a.controlThreadId}` : "not attached"}`, "info");
+    ctx.ui.notify(`telegram: topicsChat = ${a.topicsChat}${owned}${dmMode} · auto: ${a.topicsAuto === false ? "off" : "on"} · tidy: ${a.topicsTidy ? "on" : "off"} · names: ${a.topicsNames ?? "space"} · control: ${a.controlThreadId != null ? `#${a.controlThreadId}` : "not attached"}`, "info");
   }
 
   // ---- registrations ------------------------------------------------------
@@ -2417,12 +2457,37 @@ export default function telegramExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("away", {
-    description: "Toggle Telegram away mode — mirror ask prompts + idle pings to Telegram",
+    description: "Toggle Telegram away mode — create this session's topic if needed and mirror prompts + idle pings",
     handler: async (_args, ctx) => {
       if (excluded(ctx)) return;
       lastCtx = ctx;
-      const a = loadAccess(warn);
-      if (a.notifyMode) {
+      let a = loadAccess(warn);
+      const chatId = a.topicsChat;
+      if (chatId && a.topicsAuto === false && !topicFor(a)) {
+        if (!token || !bridgeEnabled(a)) {
+          ctx.ui.notify("telegram: run /telegram on before creating a topic with /away", "warning");
+          return;
+        }
+        const epoch = routeEpoch;
+        await ensureTopic(ctx, true);
+        if (stopped || epoch !== routeEpoch) return;
+        a = loadAccess(warn);
+        const topic = topicFor(a);
+        if (!bridgeEnabled(a) || !topic || topic.chatId !== chatId || !ownsTopic(a, ctx, chatId, topic.threadId)) {
+          ctx.ui.notify("telegram: no session topic attached — /away was not enabled", "warning");
+          return;
+        }
+        refreshTopicClaim(ctx);
+        await updateSessionStatus(ctx, undefined, true);
+        a = loadAccess(warn);
+        if (epoch !== routeEpoch || !bridgeEnabled(a) || topic !== topicFor(a)) return;
+        // Notification mode is shared. Attaching another session must not
+        // toggle off a mode that was already active in another terminal.
+        if (a.notifyMode) {
+          ctx.ui.notify(`telegram: notify ${a.notifyMode} · ${notifyChatLabel(a)}`, "info");
+          return;
+        }
+      } else if (a.notifyMode) {
         // Toggle mirroring off from whatever on-mode it was — never rewrite a
         // deliberate `always` into `away`.
         access = updateAccess((current) => { current.notifyMode = undefined; }, warn);

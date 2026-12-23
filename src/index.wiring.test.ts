@@ -108,7 +108,7 @@ beforeEach(() => {
   process.env.OMP_TELEGRAM_STATE_DIR = dir;
   delete process.env.TELEGRAM_BOT_TOKEN; // a real token in the dev environment must never leak into these tests
   for (const key of Object.keys(process.env)) {
-    if (!key.startsWith("HC_") && !["HERDR_ENV", "OMP_TELEGRAM", "OMP_TELEGRAM_RESUME", "OMP_TELEGRAM_DAEMON_CHILD", "OMP_TELEGRAM_DM_OWNER"].includes(key)) continue;
+    if (!key.startsWith("HC_") && !["HERDR_ENV", "OMP_TELEGRAM", "OMP_TELEGRAM_RESUME", "OMP_TELEGRAM_SPAWN", "OMP_TELEGRAM_DAEMON_CHILD", "OMP_TELEGRAM_DM_OWNER"].includes(key)) continue;
     inherited.set(key, process.env[key]!);
     delete process.env[key];
   }
@@ -120,6 +120,7 @@ afterEach(() => {
   else process.env.TELEGRAM_BOT_TOKEN = previousToken;
   delete process.env.OMP_TELEGRAM;
   delete process.env.OMP_TELEGRAM_RESUME;
+  delete process.env.OMP_TELEGRAM_SPAWN;
   for (const [key, value] of inherited) process.env[key] = value;
   inherited.clear();
   rmSync(dir, { recursive: true, force: true });
@@ -287,6 +288,220 @@ describe("durable session placement", () => {
     }) as typeof fetch;
   });
   afterEach(() => { globalThis.fetch = previousFetch; });
+
+  describe("on-demand session topics", () => {
+    const notices: string[] = [];
+    const ctx = {
+      ui: { notify: (text: string) => { notices.push(text); } },
+      sessionManager: { getSessionId: () => "session-1", getSessionFile: () => "/tmp/session-1.jsonl" },
+    };
+    const other = { ...ctx, sessionManager: { getSessionId: () => "B", getSessionFile: () => "/tmp/B.jsonl" } };
+
+    beforeEach(() => {
+      notices.length = 0;
+      writeAccess({ ...loadAccess(), topicsAuto: false });
+    });
+
+    test("local turns stay visible without creating a topic; /away attaches once and survives local input and resume", async () => {
+      let h = harness([]);
+      try {
+        await startBridge(h);
+        await h.handlers.get("before_agent_start")![0]({ prompt: "local", systemPrompt: [] }, ctx);
+        await h.handlers.get("agent_end")![0]({ messages: [] }, ctx);
+
+        expect(calls).toEqual([]);
+        expect(listSessionStatuses()).toMatchObject([{ sessionId: "session-1", state: "idle" }]);
+        expect(listSessionStatuses()[0].threadId).toBeUndefined();
+
+        const away = h.commands.get("away")!;
+        await away.handler("", ctx);
+
+        expect(loadAccess().notifyMode).toBe("away");
+        expect(listSessionStatuses()[0].threadId).toBe(99);
+        expect(calls.at(-1)).toMatchObject({ method: "sendMessage", threadId: 99 });
+
+        await h.handlers.get("input")![0]({ source: "interactive", text: "back" }, ctx);
+
+        expect(loadAccess().notifyMode).toBeUndefined();
+        expect(loadRegistry().threads["99"]).toMatchObject({ sessionId: "session-1", pid: process.pid });
+
+        await away.handler("", ctx);
+        await away.handler("", ctx);
+        await h.handlers.get("session_shutdown")![0]({}, ctx);
+        process.env.OMP_TELEGRAM_RESUME = resumeKey("/tmp/session-1.jsonl", "session-1");
+        h = harness([]);
+        await startBridge(h);
+
+        expect(loadAccess().notifyMode).toBeUndefined();
+        expect(calls.filter(({ method }) => method === "createForumTopic")).toHaveLength(1);
+        expect(calls.at(-1)).toMatchObject({ method: "sendMessage", threadId: 99 });
+        expect(listSessionStatuses()[0].threadId).toBe(99);
+      } finally {
+        await h.handlers.get("session_shutdown")![0]({}, ctx);
+      }
+    });
+
+    test("auto defaults to on; manual mode can be set before enabling topics and switched back live", async () => {
+      writeAccess({ enabled: true, allowFrom: ["42"], controlThreadId: 98 });
+      const h = harness([]);
+      const command = h.commands.get("telegram")!;
+      try {
+        await startBridge(h);
+        await command.handler("topics auto status", ctx);
+        expect(notices.at(-1)).toBe("telegram: topics auto on");
+
+        await command.handler("topics auto off", ctx);
+        await command.handler("topics on", ctx);
+        await command.handler("topics auto invalid", ctx);
+
+        expect(notices.at(-1)).toContain("usage:");
+        expect(loadAccess()).toMatchObject({ topicsAuto: false, topicsChat: "42" });
+        expect(calls.some(({ method }) => method === "createForumTopic")).toBe(false);
+
+        await command.handler("topics auto on", ctx);
+        await command.handler("topics auto off", ctx);
+
+        expect(listSessionStatuses()[0].threadId).toBe(99);
+        expect(loadRegistry().threads["99"].pid).toBe(process.pid);
+        expect(calls.filter(({ method }) => method === "createForumTopic")).toHaveLength(1);
+      } finally {
+        await h.handlers.get("session_shutdown")![0]({}, ctx);
+      }
+    });
+
+    test("/spawn requests only the initial thread; /away in another conversation preserves shared mirroring", async () => {
+      process.env.OMP_TELEGRAM_SPAWN = "1";
+      writeAccess({ ...loadAccess(), notifyMode: "always" });
+      const h = harness([]);
+      try {
+        await startBridge(h);
+        await h.handlers.get("session_switch")![0]({}, other);
+
+        expect(loadRegistry().threads["99"]).toMatchObject({ sessionId: "session-1", pid: 0 });
+        expect(listSessionStatuses()[0].threadId).toBeUndefined();
+        expect(calls.filter(({ method }) => method === "createForumTopic")).toHaveLength(1);
+
+        await h.commands.get("away")!.handler("", other);
+
+        expect(loadAccess().notifyMode).toBe("always");
+        expect(loadRegistry().threads["100"]).toMatchObject({ sessionId: "B", pid: process.pid });
+        expect(listSessionStatuses()[0].threadId).toBe(100);
+      } finally {
+        await h.handlers.get("session_shutdown")![0]({}, other);
+      }
+    });
+
+    test("a deleted topic is detached, not silently recreated by an outbound message", async () => {
+      const h = harness([]);
+      const respond = globalThis.fetch;
+      try {
+        await startBridge(h);
+        await h.commands.get("away")!.handler("", ctx);
+        globalThis.fetch = (async (input, init) => String(input).endsWith("/sendMessage")
+          ? Response.json({ ok: false, error_code: 400, description: "TOPIC_ID_INVALID" }, { status: 400 })
+          : respond(input, init)) as typeof fetch;
+
+        const result = await h.tools.get("telegram_send")!.execute("send", { text: "gone" }, undefined, undefined, ctx);
+
+        expect(result.isError).toBe(true);
+        expect(loadRegistry().threads).toEqual({});
+        expect(listSessionStatuses()[0].threadId).toBeUndefined();
+        expect(calls.filter(({ method }) => method === "createForumTopic")).toHaveLength(1);
+      } finally {
+        globalThis.fetch = respond;
+        await h.handlers.get("session_shutdown")![0]({}, ctx);
+      }
+    });
+
+    test("/away during Core startup upgrades the pending lookup to one topic request", async () => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const core = { terminalId: "t1", createdMs: 1 };
+      const factory = spyOn(herdrModule, "herdr").mockReturnValue({
+        ...herdrModule.herdr({}), kind: "core",
+        current: async () => {
+          entered.resolve();
+          await release.promise;
+          return { workspaceId: "w1", label: "Alpha", terminalIds: ["t1"], core };
+        },
+      });
+      const h = harness([]);
+      const starting = startBridge(h);
+      try {
+        await entered.promise;
+
+        const attaching = h.commands.get("away")!.handler("", ctx);
+        release.resolve();
+        await Promise.all([starting, attaching]);
+
+        expect(calls.filter(({ method }) => method === "createForumTopic")).toMatchObject([{ name: "Alpha" }]);
+        expect(loadAccess().notifyMode).toBe("away");
+        expect(listSessionStatuses()[0]).toMatchObject({ threadId: 99, core });
+      } finally {
+        release.resolve();
+        await starting;
+        await h.handlers.get("session_shutdown")![0]({}, ctx);
+        factory.mockRestore();
+      }
+    });
+
+    test("a failed /away does not arm a fallback chat or prevent a later retry", async () => {
+      writeAccess({ ...loadAccess(), notifyChat: "42" });
+      const h = harness([]);
+      const respond = globalThis.fetch;
+      try {
+        await startBridge(h);
+        globalThis.fetch = (async () => Response.json({ ok: false, error_code: 403, description: "forbidden" }, { status: 403 })) as typeof fetch;
+
+        await h.commands.get("away")!.handler("", ctx);
+
+        expect(loadAccess().notifyMode).toBeUndefined();
+        expect(notices.at(-1)).toContain("/away was not enabled");
+        expect(loadRegistry().threads).toEqual({});
+
+        globalThis.fetch = respond;
+        await h.commands.get("away")!.handler("", ctx);
+
+        expect(loadAccess().notifyMode).toBe("away");
+        expect(listSessionStatuses()[0].threadId).toBe(99);
+      } finally {
+        globalThis.fetch = respond;
+        await h.handlers.get("session_shutdown")![0]({}, ctx);
+      }
+    });
+
+    test("a delayed /away response cannot attach to or arm the next conversation", async () => {
+      const h = harness([]);
+      const creating = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const respond = globalThis.fetch;
+      await startBridge(h);
+      globalThis.fetch = (async (input, init) => {
+        if (String(input).endsWith("/createForumTopic")) {
+          creating.resolve();
+          await release.promise;
+        }
+        return respond(input, init);
+      }) as typeof fetch;
+      const pending = h.commands.get("away")!.handler("", ctx);
+      try {
+        await creating.promise;
+        await h.handlers.get("session_switch")![0]({}, other);
+        release.resolve();
+        await pending;
+
+        expect(loadAccess().notifyMode).toBeUndefined();
+        expect(loadRegistry().threads).toEqual({});
+        expect(listSessionStatuses()[0].sessionId).toBe("B");
+        expect(listSessionStatuses()[0].threadId).toBeUndefined();
+        expect(calls.some(({ method }) => method === "sendMessage")).toBe(false);
+      } finally {
+        release.resolve();
+        await pending;
+        await h.handlers.get("session_shutdown")![0]({}, other);
+      }
+    });
+  });
 
   test("local navigation after a matching resume parks the old conversation; restart reclaims only its own thread", async () => {
     process.env.OMP_TELEGRAM_RESUME = resumeKey("/tmp/session-1.jsonl", "session-1");
@@ -944,8 +1159,8 @@ describe("durable session placement", () => {
     }
   });
 
-  test("a topic-less Core session publishes its terminal for discovery", async () => {
-    writeAccess({ enabled: true, allowFrom: ["42"] });
+  test.each([false, true])("a topic-less Core session publishes its terminal for discovery (manual topics: %s)", async (manual) => {
+    writeAccess({ enabled: true, allowFrom: ["42"], ...(manual ? { topicsChat: "42", topicsAuto: false } : {}) });
     const core = { terminalId: "t1", createdMs: 123 };
     const backend = herdrModule.herdr({});
     const factory = spyOn(herdrModule, "herdr").mockReturnValue({

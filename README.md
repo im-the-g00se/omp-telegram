@@ -2,7 +2,7 @@
 
 Use Telegram to chat with your omp sessions and start new ones from your phone.
 
-Each top-level omp session gets its own Telegram topic; task subagents stay in
+By default each top-level omp session gets its own Telegram topic; task subagents stay in
 their parent session's topic. A separate **omp control** topic is where you run
 commands like `/spawn`, `/sessions`, `/cleanup`, and `/status`.
 
@@ -37,7 +37,7 @@ There is no build step and no runtime dependency install.
 2. Send `/newbot` and follow the prompts.
 3. Copy the bot token.
 4. In **Bot Settings**, enable topics for private chats, and turn **off**
-   "allow users to create topics". The bot creates one topic per omp session
+   "allow users to create topics". The bot creates session topics
    itself; leaving user creation on means a command like `/spawn` typed outside
    an existing topic makes Telegram spin up a throwaway topic to hold it. If it
    is left on, `/status` and `/telegram doctor` flag it.
@@ -93,10 +93,13 @@ In omp, run:
 The bot creates:
 
 - **omp control** — bridge commands live here.
-- One topic for each omp session — chat with that session here.
+- By default, one topic for each omp session — chat with that session here.
 
-Restart any omp sessions that were already running before you enabled topics so
-they can claim their own topic.
+Prefer to create topics only when you step away? Run `/telegram topics auto off`
+**before** enabling topics or starting new sessions. Then run `/away` in the
+session you want on your phone. Returning to the keyboard stops away mode but
+keeps the topic. `/spawn` still creates a topic, and resumed sessions reuse
+their existing ones. `/telegram topics auto on` restores automatic creation.
 
 Topic names use the herdr agent name, then the herdr space label, then the
 directory name. That's the default, `/telegram topics names space`.

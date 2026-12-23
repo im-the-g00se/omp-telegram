@@ -162,6 +162,7 @@ answers to prompts created in those groups.
 | `set <key> <value>` | Tune delivery/UX (see below) |
 | `notify <chat_id>` / `notify clear` / `notify off\|away\|always` | Destination and mode for mirroring **locally-started** runs to Telegram. `away`/`always` mirror `ask` prompts (shown on the terminal AND Telegram) plus idle/blocked pings; `off` is the default. `away` auto-clears when you next type at the terminal; `always` stays until turned off. `/away` is the quick toggle for `away`. See [Notifications](#notifications). |
 | `topics on` / `topics <chat_id>` / `topics off` / `topics tidy on\|off` | Per-session **forum topics**: claim one topic per omp session, routing each session's traffic to its own thread. `on` auto-hosts in your paired DM (no id needed); `<chat_id>` hosts in a specific chat (e.g. a forum supergroup). `tidy on` deletes (DM host) or closes (group host) a session's topic when it exits; a re-adopted closed group topic is reopened. Off by default. |
+| `topics auto on\|off\|status` | Create topics for local sessions automatically (default `on`) or on demand with `/away`. Does not enable topics or remove existing ones. |
 
 Every access mutation reloads and writes `access.json` under a process-shared
 lock. The poller reads the current access policy for each message.
@@ -359,7 +360,7 @@ that message before the bridge sees it — the bridge never created it. `/status
 and `/telegram doctor` flag this whenever the setting is on.
 
 Fix: in **@BotFather → your bot → Bot Settings**, turn **off** "allow users to
-create topics". The bot creates one topic per omp session itself, so this
+create topics". The bot creates session topics itself, so this
 setting is never needed and only produces stray command topics. Type commands
 inside the **omp control** topic and the picker appears right there. Delete any
 leftover stray topics from the Telegram client.
@@ -641,8 +642,8 @@ Set it up:
 - **Run failures** — a Telegram-initiated run that fails at the provider (quota exhausted, 429, etc.) no longer dies silently: the first scheduled retry, the model fallback switch, and the terminal failure (with a hint at `/model` and `/sessions`) land in the same topic the reply would have used. A recovered retry reports back too. `explicit` streaming mode opts out, like it does for all automatic egress.
 - Only **locally-started** runs mirror — Telegram-initiated runs already stream
   their reply back, so they never double-notify.
-- With **topics mode** on, a session's prompts/pings land in its own topic;
-  otherwise they go to the flat notify chat. Status and arming report the
+- A session's prompts/pings land in its own topic if attached; otherwise
+  they go to the flat notify chat if configured. Status and arming report the
   destination that will actually be used (topic first).
 - Sending doesn't need the poll lock, so in a multi-session setup any session
   with the token configured mirrors on its own — including the `<dir>` so you can
@@ -672,11 +673,14 @@ Session shutdown and agent completion clear pending timers.
 When several omp sessions share one bot, a single chat can't tell them apart: the
 poll-lock holder receives every message and its replies land in the chat's main
 view, so you can't address a specific session. **Topics mode** gives each session
-its own Telegram **forum topic**, following the omp session name by default or
-the herdr agent/space/folder name in space mode, inside one operator-chosen chat.
+its own Telegram **forum topic** in one operator-chosen chat. Names follow
+the herdr agent/space/folder by default, or the omp session in session mode.
 
 ```
-/telegram topics on           # topics on, auto-hosted in your paired DM; claim this session's topic
+/telegram topics on           # host topics in your paired DM
+/telegram topics auto off     # wait for /away before creating a local session topic
+/telegram topics auto on      # create local session topics automatically (default)
+/telegram topics auto status  # show the creation mode
 /telegram topics -1001234567890 # topics on, hosted in a forum supergroup
 /telegram topics off          # release this session's topic and turn topics off
 /telegram topics              # show the topics chat, this session's topic, and DM forum-topic mode
@@ -687,7 +691,14 @@ the herdr agent/space/folder name in space mode, inside one operator-chosen chat
 /telegram topics names status  # show the current naming mode
 ```
 
-- Each session **claims one topic** on start (and when that session runs `/telegram topics on` or `/telegram topics <chat_id>`).
+- By default each session **claims one topic** at startup. To start without
+  a new topic, run `/telegram topics auto off` before `/telegram topics on`
+  or before starting more sessions. This setting is shared across sessions.
+  `/away` creates a topic only for the current conversation and enables mirroring.
+  Turning mirroring off keeps the topic for next time. `/sessions` still lists
+  sessions without topics. `/spawn` still requests its own topic, and **omp control**
+  is unaffected. `/telegram topics auto on` also attaches running sessions.
+- **Topic names.**
   In session mode the omp session name comes first. The fallback, and space-mode
   title, is the strongest identity available, in this order: the pane's **herdr agent
   name** (what you assigned with `herdr agent start <name>` or `agent rename`, one-to-one
@@ -699,8 +710,7 @@ the herdr agent/space/folder name in space mode, inside one operator-chosen chat
   directory. Outside herdr, `basename(cwd)` is all there is. A session
   resumed from the same saved file **re-adopts**
   its existing topic instead of creating a duplicate; a second live session in the same
-  directory gets a `<name>-<pid>` topic. Sessions already running when topics are first
-  enabled must reload or restart before they claim one.
+  directory gets a `<name>-<pid>` topic when it creates one.
 - By default, task subagents running inside their parent omp process do not claim their own
   topics; their progress and final result stay in the parent session topic.
 - A message inside a configured topic follows the route claimed by that topic.
@@ -725,7 +735,7 @@ directly. Pair first with `/telegram pair <code>`. Historical state containing
 multiple DM users fails closed until repaired locally. The bot must have
 **forum-topic mode enabled for its private chats** — turn it on in **@BotFather
 → your bot → Bot Settings**. In the same settings, turn **off "allow users to
-create topics"**: the bot creates one topic per session itself, so if users may
+create topics"**: the bot creates session topics itself, so if users may
 create topics a command like `/spawn` typed outside an existing topic makes
 Telegram spin up a throwaway topic to hold it. On
 start the bridge reads `getMe`; if forum-topic mode is provably off it **skips topic
@@ -743,12 +753,12 @@ never blocks.
 
 **Topic lifecycle — persist by default, opt-in tidy.** By default topics are **not**
 closed or deleted when a session exits; they persist and are **re-adopted** on
-restart in the same directory. Turn on **tidy mode** with `/telegram topics tidy on`
+resume of the same conversation. Turn on **tidy mode** with `/telegram topics tidy on`
 to clean each session's topic on a **clean exit**: in a DM host the topic is
 *deleted* (the Bot API's only option there — this also removes its message history
 and its stale-topic auto-resume identity), and in a **forum supergroup** it is
-*closed* (parked, history kept) and **reopened** automatically when the next omp run
-in that directory re-adopts it. A crash or `kill -9` skips the clean-exit path; sweep
+*closed* (parked, history kept) and **reopened** automatically when the same
+conversation resumes. A crash or `kill -9` skips the clean-exit path; sweep
 those leftovers with the owner `/cleanup` command — `/cleanup` previews the stale
 topics with a confirm button (or `/cleanup go`) and then deletes (DM host) or closes
 (group host) them, never touching live sessions or `omp control`. Either way, `/spawn` from Telegram always
